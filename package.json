@@ -1,0 +1,64 @@
+{
+  "name": "subtile",
+  "version": "0.1.0",
+  "description": "High-performance ASS/SSA subtitle renderer for web video.",
+  "type": "module",
+  "private": true,
+  "packageManager": "npm@11.12.1",
+  "engines": {
+    "node": ">=22.11.0",
+    "npm": ">=11.12.1"
+  },
+  "main": "./dist/subtile.js",
+  "module": "./dist/subtile.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/subtile.js"
+    },
+    "./worker": {
+      "types": "./dist/types/worker/render-worker.d.ts",
+      "import": "./dist/subtile-worker.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run typecheck && rspack build --config rspack.lib.config.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src tests",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "benchmark": "vitest bench",
+    "native:fetch": "native/build/fetch-sources.sh",
+    "native:build": "native/build/build-wasm.sh",
+    "native:docker": "native/build/docker-build.sh",
+    "native:smoke": "node native/smoke/render-smoke.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@rsbuild/core": "^2.0.6",
+    "@rsbuild/plugin-react": "^2.0.0",
+    "@rspack/cli": "^1.2.8",
+    "@rspack/core": "^1.2.8",
+    "@rspack/dev-server": "^1.1.1",
+    "@tailwindcss/postcss": "^4.3.0",
+    "@tanstack/react-router": "^1.169.2",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "eslint": "^9.22.0",
+    "globals": "^16.0.0",
+    "prettier": "^3.5.3",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "tailwindcss": "^4.3.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.8"
+  }
+}

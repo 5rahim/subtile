@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+coverage/
+.vite/
+.vitest/
+native/.build/
+native/artifacts/
+native/sources/
+*.log
+.DS_Store
+.idea/
