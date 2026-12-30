@@ -130,3 +130,7 @@ Run `npm run native:docker` whenever you modify files under `native/`.
 ## Third-party notices
 
 The compiled WebAssembly files statically link libass, FreeType, HarfBuzz, FriBidi, Brotli, the Emscripten runtime, and mimalloc. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for versions, upstream sources, and licenses.
+
+## License
+
+Subtile is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE) for details.

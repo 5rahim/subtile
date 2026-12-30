@@ -2,6 +2,7 @@
   "name": "subtile",
   "version": "0.2.1",
   "description": "High-performance ASS/SSA subtitle renderer for web video.",
+  "license": "MPL-2.0",
   "type": "module",
   "private": true,
   "packageManager": "npm@11.12.1",
@@ -38,6 +39,7 @@
     "native/artifacts/subtile-libass-baseline-st.js",
     "native/artifacts/subtile-libass-baseline-st.wasm",
     "native/artifacts/build-metadata.json",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
