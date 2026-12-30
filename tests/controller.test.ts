@@ -108,7 +108,8 @@ describe("renderer controller dynamic api", () => {
     const styleIndex = await controller.createStyle({ name: "Alt", fontFamily: "Noto Sans", fontSize: 36 });
     await controller.updateStyle(styleIndex, { primaryColor: 0x00ffffff, outline: 2 });
     const styles = await controller.listStyles();
-    await controller.styleOverrideFromIndex(styleIndex);
+    await controller.setStyleOverrideByIndex(styleIndex);
+    await controller.clearStyleOverride();
     await controller.setRenderOptions({ margins: { top: 1, bottom: 2, left: 3, right: 4 }, fontScale: 1.1 });
     const offset = await controller.stepSub(12, 1);
 
@@ -126,7 +127,8 @@ describe("renderer controller dynamic api", () => {
       "create-style",
       "set-style",
       "get-styles",
-      "style-override",
+      "set-style-override",
+      "clear-style-override",
       "set-render-options",
       "step-sub",
     ]);
@@ -269,6 +271,8 @@ function responseFor(message: RendererMessage): RendererResponse {
           },
         ],
       };
+    case "init":
+      return { type: "ready", id: message.id, threadCount: 1, backend: "webgl2", wasmVariant: "simd-mt", hasFrameAtlas: true };
     case "step-sub":
       return { type: "step-sub", id: message.id, offsetSeconds: 1.25 };
     default:

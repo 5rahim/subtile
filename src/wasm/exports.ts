@@ -43,6 +43,7 @@ export interface SubtileWasmModule {
   readonly HEAP16?: Int16Array;
   readonly HEAPU32?: Uint32Array;
   readonly HEAP32?: Int32Array;
+  readonly HEAPF32?: Float32Array;
   readonly HEAPF64?: Float64Array;
   _subtile_alloc(size: number): number;
   _subtile_free(ptr: number): void;
@@ -70,6 +71,7 @@ export interface SubtileWasmModule {
   _subtile_renderer_set_default_font(renderer: number, namePtr: number, nameSize: number): number;
   _subtile_renderer_set_fallback_font(renderer: number, namePtr: number, nameSize: number, dataPtr: number, dataSize: number): number;
   _subtile_renderer_add_font(renderer: number, namePtr: number, nameSize: number, dataPtr: number, dataSize: number): number;
+  _subtile_renderer_add_font_owned?(renderer: number, namePtr: number, nameSize: number, dataPtr: number, dataSize: number): number;
   _subtile_renderer_create_track(renderer: number): number;
   _subtile_renderer_load_track(renderer: number, dataPtr: number, dataSize: number): number;
   _subtile_renderer_process_data(renderer: number, dataPtr: number, dataSize: number): number;
@@ -97,6 +99,28 @@ export interface SubtileWasmModule {
   _subtile_renderer_style_override(renderer: number, stylePtr: number, bits: number, fontScale: number): number;
   _subtile_renderer_style_override_from_index(renderer: number, index: number, bits: number, fontScale: number): number;
   _subtile_renderer_disable_style_override(renderer: number): number;
+  _subtile_renderer_has_frame_atlas?(): number;
+  _subtile_renderer_pack_atlas?(renderer: number, imagePtr: number, maxSize: number, padding: number, maxPages: number, outHeaderPtr: number): number;
+  _subtile_renderer_atlas_reset?(renderer: number): void;
+  _subtile_renderer_composite_rgba_dirty?(
+    renderer: number,
+    imagePtr: number,
+    canvasWidth: number,
+    canvasHeight: number,
+    colorMatrixPtr: number,
+    colorOffsetPtr: number,
+    outStatePtr: number,
+  ): number;
+  _subtile_renderer_prune_events?(renderer: number, deadlineSeconds: number): number;
+  _subtile_renderer_configure_prune?(renderer: number, delaySeconds: number): number;
+  _subtile_renderer_splice_events?(renderer: number, firstEid: number, nRemove: number, dataPtr: number, dataSize: number): number;
+  _subtile_renderer_set_style_line?(renderer: number, sid: number, dataPtr: number, dataSize: number): number;
+  _subtile_renderer_reset_layout_state?(renderer: number): number;
+  _subtile_renderer_events_modified?(renderer: number, firstEid: number): number;
+  _subtile_renderer_event_time_range?(renderer: number, outRangeMsPtr: number): number;
+  _subtile_renderer_missing_font_count?(renderer: number): number;
+  _subtile_renderer_get_missing_font?(renderer: number, index: number, outNamePtr: number, outCap: number, outMetaPtr: number): number;
+  _subtile_renderer_clear_missing_fonts?(renderer: number): void;
 }
 
 export type SubtileWasmLoader = (options?: Record<string, unknown>) => Promise<SubtileWasmModule>;

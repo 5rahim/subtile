@@ -1,8 +1,17 @@
 import type { SubtileEvent, SubtileEventPatch, SubtileStyle, SubtileStylePatch } from "../ass/types";
 import type { VideoColorSpace } from "../gpu/color";
-import type { ActiveTextureUploadMode, TextureUploadMode } from "../gpu/webgl2-ass-renderer";
+import type {
+  ActiveRenderBackend,
+  ActiveTextureUploadMode,
+  ActiveWasmVariant,
+  MissingFontEntry,
+  RenderBackend,
+  TextureUploadMode,
+  WasmVariant,
+} from "../gpu/renderer-types";
+import type { WasmVariantUrls } from "../wasm/variants";
 
-export type RendererPresentationMode = "direct" | "bitmap";
+export type RendererPresentationMode = "direct" | "bitmap" | "main-canvas";
 
 export interface RendererMessageBase {
   readonly id: number;
@@ -10,9 +19,11 @@ export interface RendererMessageBase {
 
 export interface RendererInitMessage extends RendererMessageBase {
   readonly type: "init";
-  readonly canvas: OffscreenCanvas;
+  readonly canvas?: OffscreenCanvas;
   readonly presentationMode: RendererPresentationMode;
   readonly wasmModuleUrl: string;
+  readonly wasmVariant?: WasmVariant;
+  readonly wasmVariantUrls?: WasmVariantUrls;
   readonly wasmLoaderOptions?: Record<string, unknown>;
   readonly suppressWasmStderr?: boolean;
   readonly width: number;
@@ -26,6 +37,8 @@ export interface RendererInitMessage extends RendererMessageBase {
   readonly logLevel?: number;
   readonly memoryLimits?: RendererMemoryLimits;
   readonly videoColorSpace?: VideoColorSpace;
+  readonly videoFullRange?: boolean;
+  readonly backend?: RenderBackend;
   readonly uploadMode?: TextureUploadMode;
 }
 
@@ -33,6 +46,16 @@ export interface RendererLoadTrackMessage extends RendererMessageBase {
   readonly type: "load-track";
   readonly ass: ArrayBuffer;
   readonly fonts?: readonly RendererFontAttachment[];
+}
+
+export interface RendererPreloadTrackMessage extends RendererMessageBase {
+  readonly type: "preload-track";
+  readonly ass: ArrayBuffer;
+  readonly fonts?: readonly RendererFontAttachment[];
+}
+
+export interface RendererActivatePreloadedTrackMessage extends RendererMessageBase {
+  readonly type: "activate-preloaded-track";
 }
 
 export interface RendererFontAttachment {
@@ -82,6 +105,33 @@ export interface RendererProcessChunkMessage extends RendererMessageBase {
   readonly durationSeconds: number;
 }
 
+export interface RendererPruneEventsMessage extends RendererMessageBase {
+  readonly type: "prune-events";
+  readonly deadlineSeconds: number;
+}
+
+export interface RendererConfigurePruneMessage extends RendererMessageBase {
+  readonly type: "configure-prune";
+  readonly delaySeconds: number;
+}
+
+export interface RendererSpliceEventsMessage extends RendererMessageBase {
+  readonly type: "splice-events";
+  readonly firstEid: number;
+  readonly removeCount: number;
+  readonly lines: string;
+}
+
+export interface RendererSetStyleLineMessage extends RendererMessageBase {
+  readonly type: "set-style-line";
+  readonly index: number;
+  readonly line: string;
+}
+
+export interface RendererGetEventTimeRangeMessage extends RendererMessageBase {
+  readonly type: "get-event-time-range";
+}
+
 export interface RendererAddFontsMessage extends RendererMessageBase {
   readonly type: "add-fonts";
   readonly fonts: readonly RendererFontAttachment[];
@@ -99,6 +149,12 @@ export interface RendererReloadFontsMessage extends RendererMessageBase {
 export interface RendererCreateEventMessage extends RendererMessageBase {
   readonly type: "create-event";
   readonly event?: SubtileEventPatch;
+}
+
+export interface RendererCreateEventsMessage {
+  readonly type: "create-events";
+  readonly id: number;
+  readonly events: readonly SubtileEventPatch[];
 }
 
 export interface RendererGetEventsMessage extends RendererMessageBase {
@@ -140,16 +196,16 @@ export interface RendererRemoveStyleMessage extends RendererMessageBase {
   readonly index: number;
 }
 
-export interface RendererStyleOverrideMessage extends RendererMessageBase {
-  readonly type: "style-override";
+export interface RendererSetStyleOverrideMessage extends RendererMessageBase {
+  readonly type: "set-style-override";
   readonly style?: SubtileStylePatch;
   readonly styleIndex?: number;
   readonly bits?: number;
   readonly fontScale?: number;
 }
 
-export interface RendererDisableStyleOverrideMessage extends RendererMessageBase {
-  readonly type: "disable-style-override";
+export interface RendererClearStyleOverrideMessage extends RendererMessageBase {
+  readonly type: "clear-style-override";
 }
 
 export interface RendererSetRenderOptionsMessage extends RendererMessageBase {
@@ -180,6 +236,7 @@ export interface RendererResizeMessage extends RendererMessageBase {
 export interface RendererSetVideoColorSpaceMessage extends RendererMessageBase {
   readonly type: "set-video-color-space";
   readonly videoColorSpace: VideoColorSpace;
+  readonly fullRange?: boolean;
 }
 
 export interface RendererSetUploadModeMessage extends RendererMessageBase {
@@ -202,13 +259,21 @@ export interface RendererDestroyMessage extends RendererMessageBase {
 export type RendererMessage =
   | RendererInitMessage
   | RendererLoadTrackMessage
+  | RendererPreloadTrackMessage
+  | RendererActivatePreloadedTrackMessage
   | RendererProcessDataMessage
   | RendererProcessCodecPrivateMessage
   | RendererProcessChunkMessage
+  | RendererPruneEventsMessage
+  | RendererConfigurePruneMessage
+  | RendererSpliceEventsMessage
+  | RendererSetStyleLineMessage
+  | RendererGetEventTimeRangeMessage
   | RendererAddFontsMessage
   | RendererSetDefaultFontMessage
   | RendererReloadFontsMessage
   | RendererCreateEventMessage
+  | RendererCreateEventsMessage
   | RendererGetEventsMessage
   | RendererSetEventMessage
   | RendererRemoveEventMessage
@@ -217,8 +282,8 @@ export type RendererMessage =
   | RendererGetStylesMessage
   | RendererSetStyleMessage
   | RendererRemoveStyleMessage
-  | RendererStyleOverrideMessage
-  | RendererDisableStyleOverrideMessage
+  | RendererSetStyleOverrideMessage
+  | RendererClearStyleOverrideMessage
   | RendererSetRenderOptionsMessage
   | RendererStepSubMessage
   | RendererRenderMessage
@@ -229,10 +294,25 @@ export type RendererMessage =
   | RendererFreeTrackMessage
   | RendererDestroyMessage;
 
+export interface RendererDirtyRectPayload {
+  readonly width: number;
+  readonly height: number;
+  readonly dirtyX0: number;
+  readonly dirtyY0: number;
+  readonly dirtyX1: number;
+  readonly dirtyY1: number;
+  readonly hasContent: boolean;
+  readonly hadPrevious: boolean;
+  readonly buffer?: ArrayBuffer;
+}
+
 export interface RendererReadyResponse {
   readonly type: "ready";
   readonly id: number;
   readonly threadCount: number;
+  readonly backend: ActiveRenderBackend;
+  readonly wasmVariant: ActiveWasmVariant;
+  readonly hasFrameAtlas: boolean;
 }
 
 export interface RendererAckResponse {
@@ -246,10 +326,12 @@ export interface RendererFrameResponse {
   readonly id: number;
   readonly mediaTimeSeconds: number;
   readonly image?: ImageBitmap;
+  readonly dirtyRect?: RendererDirtyRectPayload;
   readonly changed: number;
   readonly imageCount: number;
   readonly renderDurationMs: number;
   readonly uploadMode: ActiveTextureUploadMode;
+  readonly missingFonts?: readonly MissingFontEntry[];
 }
 
 export interface RendererFrameSkippedResponse {
@@ -260,12 +342,13 @@ export interface RendererFrameSkippedResponse {
   readonly imageCount: number;
   readonly renderDurationMs: number;
   readonly uploadMode: ActiveTextureUploadMode;
+  readonly missingFonts?: readonly MissingFontEntry[];
 }
 
 export interface RendererIndexResponse {
   readonly type: "index";
   readonly id: number;
-  readonly command: "create-event" | "create-style";
+  readonly command: "create-event" | "create-style" | "splice-events";
   readonly index: number;
 }
 
@@ -287,6 +370,12 @@ export interface RendererStepSubResponse {
   readonly offsetSeconds: number;
 }
 
+export interface RendererTimeRangeResponse {
+  readonly type: "time-range";
+  readonly id: number;
+  readonly range: { readonly startSeconds: number; readonly endSeconds: number } | null;
+}
+
 export interface RendererErrorResponse {
   readonly type: "error";
   readonly id?: number;
@@ -303,4 +392,5 @@ export type RendererResponse =
   | RendererEventsResponse
   | RendererStylesResponse
   | RendererStepSubResponse
+  | RendererTimeRangeResponse
   | RendererErrorResponse;

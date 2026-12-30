@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { rspack } from "@rspack/core";
 import { resolve, typeScriptRule } from "./rspack.shared.config.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -28,6 +29,14 @@ export default {
   },
   optimization: {
     minimize: true,
+    // Apps that bundle Subtile must leave its runtime WASM loader import alone, so the
+    // webpackIgnore and @vite-ignore comments have to survive minification.
+    minimizer: [
+      new rspack.SwcJsMinimizerRspackPlugin({
+        extractComments: false,
+        minimizerOptions: { format: { comments: "all" } },
+      }),
+    ],
   },
   resolve,
 };

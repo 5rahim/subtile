@@ -1,12 +1,19 @@
+import type { ActiveRenderBackend, ActiveWasmVariant, ExecutionMode, RenderBackend, WasmVariant } from "../gpu/renderer-types";
+import { resolveWasmVariantChain, supportsWasmSimd } from "../wasm/variants";
+
 export type CapabilityKey =
   | "cross-origin-isolated"
   | "shared-array-buffer"
   | "offscreen-canvas"
+  | "render-backend"
   | "webgl2"
+  | "webgl1"
+  | "canvas2d"
   | "worker-canvas-presentation"
   | "image-bitmap-rendering-context"
   | "request-video-frame-callback"
-  | "webgpu";
+  | "webgpu"
+  | "wasm-simd";
 
 export interface CapabilityGate {
   readonly key: CapabilityKey;
@@ -41,6 +48,7 @@ export type OffscreenCanvasProbeConstructor = new (width: number, height: number
 export interface NavigatorProbe {
   readonly gpu?: unknown;
   readonly userAgent?: string;
+  readonly deviceMemory?: number;
 }
 
 export interface VideoElementPrototypeProbe {
@@ -55,51 +63,77 @@ export interface CapabilityProbeEnvironment {
   readonly crossOriginIsolated?: boolean;
   readonly SharedArrayBuffer?: unknown;
   readonly OffscreenCanvas?: OffscreenCanvasProbeConstructor;
+  readonly Worker?: unknown;
   readonly HTMLVideoElement?: VideoElementConstructorProbe;
   readonly document?: DocumentProbe;
   readonly navigator?: NavigatorProbe;
 }
 
-export const requiredCapabilityKeys: readonly CapabilityKey[] = [
-  "cross-origin-isolated",
-  "shared-array-buffer",
-  "offscreen-canvas",
-  "webgl2",
-  "worker-canvas-presentation",
-];
+export interface RuntimePlan {
+  readonly wasmVariant: ActiveWasmVariant;
+  readonly wasmVariantChain: readonly ActiveWasmVariant[];
+  readonly executionMode: Exclude<ExecutionMode, "auto">;
+  readonly backend: ActiveRenderBackend;
+  readonly scheduler: "rvfc" | "raf";
+  readonly isLowMemory: boolean;
+  readonly defaultGlyphLimit: number;
+  readonly defaultBitmapCacheLimit: number;
+}
+
+export const requiredCapabilityKeys: readonly CapabilityKey[] = ["render-backend"];
 
 export function detectCapabilities(
   environment: CapabilityProbeEnvironment = globalThis,
 ): BrowserCapabilities {
+  const webgl2Supported = hasContext(environment, "webgl2");
+  const webgl1Supported = hasContext(environment, "webgl");
+  const canvas2dSupported = hasContext(environment, "2d");
+  const simdSupported = supportsWasmSimd();
   const gates: readonly CapabilityGate[] = [
+    gate(
+      "render-backend",
+      "Render backend",
+      true,
+      webgl2Supported || webgl1Supported || canvas2dSupported,
+      "requires WebGL2, WebGL1, or Canvas 2D fallback",
+    ),
     gate(
       "cross-origin-isolated",
       "Cross-origin isolation",
-      true,
+      false,
       environment.crossOriginIsolated === true,
-      "required for the pthread-enabled Wasm artifact and SharedArrayBuffer-backed memory",
+      "enables optional pthread Wasm; single-threaded SIMD runs without COOP/COEP",
     ),
     gate(
       "shared-array-buffer",
       "SharedArrayBuffer",
-      true,
+      false,
       typeof environment.SharedArrayBuffer === "function",
-      "required for Emscripten pthreads and shared Wasm memory",
+      "enables optional Emscripten pthreads and shared Wasm memory",
+    ),
+    gate(
+      "wasm-simd",
+      "WebAssembly SIMD128",
+      false,
+      simdSupported,
+      "accelerates native libass blur, blending, and compositing kernels",
     ),
     gate(
       "offscreen-canvas",
       "OffscreenCanvas",
-      true,
+      false,
       typeof environment.OffscreenCanvas === "function",
-      "required for worker-side GPU rendering",
+      "enables worker-side GPU compositing; worker-main-canvas and main-thread fallbacks exist",
     ),
-    gate("webgl2", "WebGL2", true, hasWebGl2(environment), "required primary GPU backend"),
+    gate("webgl2", "WebGL2", false, webgl2Supported, "preferred GPU backend with texture arrays"),
+    gate("webgl1", "WebGL1", false, webgl1Supported, "fallback GPU backend when WebGL2 is unavailable"),
+    gate("canvas2d", "Canvas 2D", false, canvas2dSupported, "software fallback when WebGL is unavailable"),
     gate(
       "worker-canvas-presentation",
       "Worker canvas presentation",
-      true,
+      false,
       hasWorkerCanvasPresentation(environment),
-      "required to present worker-rendered subtitles, preferably through direct OffscreenCanvas transfer",
+      "direct OffscreenCanvas transfer or ImageBitmapRenderingContext",
     ),
     gate(
       "image-bitmap-rendering-context",
@@ -115,13 +149,7 @@ export function detectCapabilities(
       typeof environment.HTMLVideoElement?.prototype?.requestVideoFrameCallback === "function",
       "preferred for video-time synchronized rendering; requestAnimationFrame fallback is available",
     ),
-    gate(
-      "webgpu",
-      "WebGPU",
-      false,
-      Boolean(environment.navigator?.gpu),
-      "optional future GPU backend",
-    ),
+    gate("webgpu", "WebGPU", false, Boolean(environment.navigator?.gpu), "optional opt-in GPU backend"),
   ];
 
   return {
@@ -142,6 +170,69 @@ export function createCapabilitySummary(
   };
 }
 
+export function resolveRuntimePlan(
+  environment: CapabilityProbeEnvironment = globalThis,
+  overrides: {
+    readonly wasmVariant?: WasmVariant;
+    readonly executionMode?: ExecutionMode;
+    readonly backend?: RenderBackend;
+  } = {},
+): RuntimePlan {
+  const userAgent = environment.navigator?.userAgent ?? "";
+  const deviceMemory = environment.navigator?.deviceMemory;
+  const isLowMemory = typeof deviceMemory === "number" && Number.isFinite(deviceMemory) && deviceMemory <= 2;
+
+  const wasmVariantChain = resolveWasmVariantChain(overrides.wasmVariant ?? "auto", {
+    crossOriginIsolated: environment.crossOriginIsolated === true,
+    hasSharedArrayBuffer: typeof environment.SharedArrayBuffer === "function",
+    supportsSimd: supportsWasmSimd(),
+    userAgent,
+  });
+
+  const hasWorker = typeof (environment as { Worker?: unknown }).Worker === "function";
+  const hasOffscreen = typeof environment.OffscreenCanvas === "function";
+  const canTransfer = hasCanvasTransfer(environment);
+  const hasBitmap = hasCanvasContext(environment, "bitmaprenderer");
+
+  let executionMode: Exclude<ExecutionMode, "auto">;
+  if (overrides.executionMode && overrides.executionMode !== "auto") {
+    executionMode = overrides.executionMode;
+  } else if (!hasWorker) {
+    executionMode = "main-thread";
+  } else if (hasOffscreen && canTransfer) {
+    executionMode = "worker-direct";
+  } else if (hasOffscreen && hasBitmap) {
+    executionMode = "worker-bitmap";
+  } else {
+    executionMode = "worker-main-canvas";
+  }
+
+  let backend: ActiveRenderBackend;
+  if (overrides.backend && overrides.backend !== "auto") {
+    backend = overrides.backend;
+  } else if (hasContext(environment, "webgl2")) {
+    backend = "webgl2";
+  } else if (hasContext(environment, "webgl")) {
+    backend = "webgl1";
+  } else {
+    backend = "canvas2d";
+  }
+
+  const scheduler =
+    typeof environment.HTMLVideoElement?.prototype?.requestVideoFrameCallback === "function" ? "rvfc" : "raf";
+
+  return {
+    wasmVariant: wasmVariantChain[0] ?? "baseline-st",
+    wasmVariantChain,
+    executionMode,
+    backend,
+    scheduler,
+    isLowMemory,
+    defaultGlyphLimit: isLowMemory ? 1000 : 3000,
+    defaultBitmapCacheLimit: isLowMemory ? 32 : 128,
+  };
+}
+
 function gate(
   key: CapabilityKey,
   label: string,
@@ -152,11 +243,11 @@ function gate(
   return { key, label, required, supported, detail };
 }
 
-function hasWebGl2(environment: CapabilityProbeEnvironment): boolean {
+function hasContext(environment: CapabilityProbeEnvironment, contextId: string): boolean {
   if (typeof environment.OffscreenCanvas === "function") {
     try {
       const canvas = new environment.OffscreenCanvas(1, 1);
-      if (canvas.getContext("webgl2", { alpha: true })) {
+      if (canvas.getContext(contextId, { alpha: true })) {
         return true;
       }
     } catch {
@@ -164,12 +255,11 @@ function hasWebGl2(environment: CapabilityProbeEnvironment): boolean {
     }
   }
 
-  return hasCanvasContext(environment, "webgl2");
+  return hasCanvasContext(environment, contextId);
 }
 
 function hasCanvasContext(environment: CapabilityProbeEnvironment, contextId: string): boolean {
   const documentProbe = environment.document;
-
   if (!documentProbe) {
     return false;
   }
@@ -181,17 +271,19 @@ function hasCanvasContext(environment: CapabilityProbeEnvironment, contextId: st
   }
 }
 
-function hasWorkerCanvasPresentation(environment: CapabilityProbeEnvironment): boolean {
+function hasCanvasTransfer(environment: CapabilityProbeEnvironment): boolean {
   const documentProbe = environment.document;
-
   if (!documentProbe) {
     return false;
   }
 
   try {
-    const canvas = documentProbe.createElement("canvas");
-    return typeof canvas.transferControlToOffscreen === "function" || Boolean(canvas.getContext("bitmaprenderer"));
+    return typeof documentProbe.createElement("canvas").transferControlToOffscreen === "function";
   } catch {
     return false;
   }
+}
+
+function hasWorkerCanvasPresentation(environment: CapabilityProbeEnvironment): boolean {
+  return hasCanvasTransfer(environment) || hasCanvasContext(environment, "bitmaprenderer");
 }

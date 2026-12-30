@@ -92,6 +92,16 @@ describe("font registry", () => {
     expect(registry.hasFont("Franklin Gothic Book")).toBe(true);
     expect(attachment?.name).toBe("Franklin Gothic Book");
   });
+
+  it("does not allow a fallback alias to overwrite an explicitly registered font", () => {
+    const registry = new FontRegistry();
+    registry.addFont({ name: "Arial", data: new Uint8Array([1, 2, 3]) });
+    registry.addFont({ name: "Noto Sans", aliases: ["Arial"], data: new Uint8Array([9, 9, 9]) });
+
+    const attachment = registry.attachmentsForFontNames(["Arial"])[0];
+    expect(attachment?.name).toBe("Arial");
+    expect(Array.from(new Uint8Array(attachment?.data ?? new ArrayBuffer(0)))).toEqual([1, 2, 3]);
+  });
 });
 
 function buildSfntFont(names: readonly (readonly [number, string])[]): ArrayBuffer {

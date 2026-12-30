@@ -1,9 +1,9 @@
-import { subtileNativeErrorNames, type SubtileNativeErrorCode } from "./exports";
+import { subtileNativeErrorNames } from "./exports";
 
 export class SubtileNativeError extends Error {
   constructor(
     readonly operation: string,
-    readonly code: SubtileNativeErrorCode,
+    readonly code: number,
   ) {
     const nativeErrorNames: Partial<Record<number, string>> = subtileNativeErrorNames;
     super(`${operation} failed: ${nativeErrorNames[code] ?? `native error ${String(code)}`}`);

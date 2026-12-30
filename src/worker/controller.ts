@@ -1,9 +1,19 @@
-import type { VideoColorSpace } from "../gpu/color";
-import type { TextureUploadMode } from "../gpu/webgl2-ass-renderer";
-import { FontRegistry } from "../fonts/font-registry";
 import type { SubtileEvent, SubtileEventPatch, SubtileStyle, SubtileStylePatch } from "../ass/types";
+import { FontRegistry } from "../fonts/font-registry";
+import type { VideoColorSpace } from "../gpu/color";
+import type {
+  ActiveRenderBackend,
+  ActiveTextureUploadMode,
+  ActiveWasmVariant,
+  MissingFontEntry,
+  RenderBackend,
+  TextureUploadMode,
+  WasmVariant,
+} from "../gpu/renderer-types";
+import type { WasmVariantUrls } from "../wasm/variants";
 import type {
   RendererAckResponse,
+  RendererDirtyRectPayload,
   RendererEventsResponse,
   RendererFontAttachment,
   RendererFrameResponse,
@@ -13,13 +23,14 @@ import type {
   RendererMessage,
   RendererPresentationMode,
   RendererProcessChunkMessage,
-  RendererRenderMessage,
-  RendererRuntimeOptions,
   RendererReadyResponse,
+  RendererRenderMessage,
   RendererResponse,
+  RendererRuntimeOptions,
   RendererSetVideoColorSpaceMessage,
   RendererStepSubResponse,
   RendererStylesResponse,
+  RendererTimeRangeResponse,
 } from "./protocol";
 
 export interface SubtileRendererControllerOptions {
@@ -29,6 +40,8 @@ export interface SubtileRendererControllerOptions {
 
 export interface SubtileRendererInitOptions {
   readonly wasmModuleUrl: string;
+  readonly wasmVariant?: WasmVariant;
+  readonly wasmVariantUrls?: WasmVariantUrls;
   readonly width: number;
   readonly height: number;
   readonly storageWidth: number;
@@ -42,6 +55,8 @@ export interface SubtileRendererInitOptions {
   readonly logLevel?: number;
   readonly memoryLimits?: RendererInitMessage["memoryLimits"];
   readonly videoColorSpace?: VideoColorSpace;
+  readonly videoFullRange?: boolean;
+  readonly backend?: RenderBackend;
   readonly uploadMode?: TextureUploadMode;
   readonly presentationMode?: RendererPresentationMode | "auto";
 }
@@ -52,7 +67,8 @@ export interface RenderFrameResult {
   readonly changed: number;
   readonly imageCount: number;
   readonly renderDurationMs: number;
-  readonly uploadMode: "direct" | "copy";
+  readonly uploadMode: ActiveTextureUploadMode;
+  readonly missingFonts?: readonly MissingFontEntry[];
 }
 
 interface PendingRequest {
@@ -66,7 +82,11 @@ export class SubtileRendererController {
   readonly #pending = new Map<number, PendingRequest>();
   readonly #encoder = new TextEncoder();
   #outputContext: ImageBitmapRenderingContext | undefined;
+  #output2dContext: CanvasRenderingContext2D | undefined;
   #presentationMode: RendererPresentationMode | undefined;
+  #backend: ActiveRenderBackend | undefined;
+  #wasmVariant: ActiveWasmVariant | undefined;
+  #hasFrameAtlas = false;
   #threadCount: number | undefined;
   #nextId = 1;
   #destroyed = false;
@@ -84,6 +104,22 @@ export class SubtileRendererController {
     return this.#presentationMode;
   }
 
+  get backend(): ActiveRenderBackend | undefined {
+    return this.#backend;
+  }
+
+  get wasmVariant(): ActiveWasmVariant | undefined {
+    return this.#wasmVariant;
+  }
+
+  get hasFrameAtlas(): boolean {
+    return this.#hasFrameAtlas;
+  }
+
+  get failed(): boolean {
+    return this.#failure !== undefined;
+  }
+
   get threadCount(): number | undefined {
     return this.#threadCount;
   }
@@ -91,17 +127,19 @@ export class SubtileRendererController {
   async init(options: SubtileRendererInitOptions): Promise<void> {
     this.#assertActive();
 
-    if (typeof OffscreenCanvas !== "function") {
-      throw new Error("OffscreenCanvas is unavailable");
-    }
-
-    const { canvas: renderCanvas, mode } = this.#createRenderCanvas(options.width, options.height, options.presentationMode ?? "auto");
+    const { canvas: renderCanvas, mode } = this.#createRenderCanvas(
+      options.width,
+      options.height,
+      options.presentationMode ?? "auto",
+    );
     const message: RendererInitMessage = {
       type: "init",
       id: this.#nextRequestId(),
       canvas: renderCanvas,
       presentationMode: mode,
       wasmModuleUrl: options.wasmModuleUrl,
+      wasmVariant: options.wasmVariant,
+      wasmVariantUrls: options.wasmVariantUrls,
       wasmLoaderOptions: options.wasmLoaderOptions,
       suppressWasmStderr: options.suppressWasmStderr,
       width: options.width,
@@ -115,15 +153,21 @@ export class SubtileRendererController {
       logLevel: options.logLevel,
       memoryLimits: options.memoryLimits,
       videoColorSpace: options.videoColorSpace,
+      videoFullRange: options.videoFullRange,
+      backend: options.backend,
       uploadMode: options.uploadMode,
     };
 
-    const response = await this.#send<RendererReadyResponse>(message, [
-      renderCanvas,
+    const transfers: Transferable[] = [
+      ...(renderCanvas ? [renderCanvas] : []),
       ...fontTransferables(options.fonts),
       ...fontTransferables(options.fallbackFont ? [options.fallbackFont] : []),
-    ]);
+    ];
+    const response = await this.#send<RendererReadyResponse>(message, transfers);
     this.#threadCount = response.threadCount;
+    this.#backend = response.backend;
+    this.#wasmVariant = response.wasmVariant;
+    this.#hasFrameAtlas = response.hasFrameAtlas;
   }
 
   async loadTrack(ass: ArrayBuffer, fonts: readonly RendererFontAttachment[] = []): Promise<void> {
@@ -143,6 +187,19 @@ export class SubtileRendererController {
     }
 
     await this.loadTrackText(await response.text(), fonts);
+  }
+
+  async preloadTrack(ass: ArrayBuffer, fonts: readonly RendererFontAttachment[] = []): Promise<void> {
+    await this.#sendAck({ type: "preload-track", id: this.#nextRequestId(), ass, fonts }, [ass, ...fontTransferables(fonts)]);
+  }
+
+  async preloadTrackText(ass: string, fonts: readonly RendererFontAttachment[] | FontRegistry = []): Promise<void> {
+    const attachments = fonts instanceof FontRegistry ? fonts.attachmentsForAss(ass) : fonts;
+    await this.preloadTrack(this.#encodeText(ass), attachments);
+  }
+
+  async activatePreloadedTrack(): Promise<void> {
+    await this.#sendAck({ type: "activate-preloaded-track", id: this.#nextRequestId() });
   }
 
   async processData(data: ArrayBuffer): Promise<void> {
@@ -170,6 +227,37 @@ export class SubtileRendererController {
     await this.processChunk(this.#encodeText(data), timeSeconds, durationSeconds);
   }
 
+  async pruneEvents(deadlineSeconds: number): Promise<void> {
+    await this.#sendAck({ type: "prune-events", id: this.#nextRequestId(), deadlineSeconds });
+  }
+
+  async configurePrune(delaySeconds: number): Promise<void> {
+    await this.#sendAck({ type: "configure-prune", id: this.#nextRequestId(), delaySeconds });
+  }
+
+  async spliceEvents(firstEid: number, removeCount: number, lines: string): Promise<number> {
+    const response = await this.#send<RendererIndexResponse>({
+      type: "splice-events",
+      id: this.#nextRequestId(),
+      firstEid,
+      removeCount,
+      lines,
+    });
+    return response.index;
+  }
+
+  async setStyleLine(index: number, line: string): Promise<void> {
+    await this.#sendAck({ type: "set-style-line", id: this.#nextRequestId(), index, line });
+  }
+
+  async getEventTimeRange(): Promise<{ readonly startSeconds: number; readonly endSeconds: number } | null> {
+    const response = await this.#send<RendererTimeRangeResponse>({
+      type: "get-event-time-range",
+      id: this.#nextRequestId(),
+    });
+    return response.range;
+  }
+
   async addFont(font: RendererFontAttachment): Promise<void> {
     await this.addFonts([font]);
   }
@@ -189,6 +277,14 @@ export class SubtileRendererController {
   async createEvent(event: SubtileEventPatch = {}): Promise<number> {
     const response = await this.#send<RendererIndexResponse>({ type: "create-event", id: this.#nextRequestId(), event });
     return response.index;
+  }
+
+  async createEvents(events: readonly SubtileEventPatch[]): Promise<void> {
+    if (events.length === 0) {
+      return;
+    }
+
+    await this.#sendAck({ type: "create-events", id: this.#nextRequestId(), events });
   }
 
   async getEvents(): Promise<readonly SubtileEvent[]> {
@@ -234,16 +330,16 @@ export class SubtileRendererController {
     await this.#sendAck({ type: "remove-style", id: this.#nextRequestId(), index });
   }
 
-  async styleOverride(style: SubtileStylePatch, bits = 0, fontScale = 0.3): Promise<void> {
-    await this.#sendAck({ type: "style-override", id: this.#nextRequestId(), style, bits, fontScale });
+  async setStyleOverride(style: SubtileStylePatch, bits = 0, fontScale = 1): Promise<void> {
+    await this.#sendAck({ type: "set-style-override", id: this.#nextRequestId(), style, bits, fontScale });
   }
 
-  async styleOverrideFromIndex(styleIndex: number, bits = 0, fontScale = 0.3): Promise<void> {
-    await this.#sendAck({ type: "style-override", id: this.#nextRequestId(), styleIndex, bits, fontScale });
+  async setStyleOverrideByIndex(styleIndex: number, bits = 0, fontScale = 1): Promise<void> {
+    await this.#sendAck({ type: "set-style-override", id: this.#nextRequestId(), styleIndex, bits, fontScale });
   }
 
-  async disableStyleOverride(): Promise<void> {
-    await this.#sendAck({ type: "disable-style-override", id: this.#nextRequestId() });
+  async clearStyleOverride(): Promise<void> {
+    await this.#sendAck({ type: "clear-style-override", id: this.#nextRequestId() });
   }
 
   async setRenderOptions(options: RendererRuntimeOptions): Promise<void> {
@@ -279,6 +375,7 @@ export class SubtileRendererController {
         imageCount: response.imageCount,
         renderDurationMs: response.renderDurationMs,
         uploadMode: response.uploadMode,
+        ...(response.missingFonts ? { missingFonts: response.missingFonts } : {}),
       };
     }
 
@@ -288,6 +385,8 @@ export class SubtileRendererController {
       }
 
       this.#outputContext?.transferFromImageBitmap(response.image);
+    } else if (this.#presentationMode === "main-canvas" && response.dirtyRect) {
+      this.#paintDirtyRect(response.dirtyRect);
     }
 
     return {
@@ -297,11 +396,12 @@ export class SubtileRendererController {
       imageCount: response.imageCount,
       renderDurationMs: response.renderDurationMs,
       uploadMode: response.uploadMode,
+      ...(response.missingFonts ? { missingFonts: response.missingFonts } : {}),
     };
   }
 
   async resize(width: number, height: number, storageWidth = width, storageHeight = height): Promise<void> {
-    if (this.#presentationMode === "bitmap") {
+    if (this.#presentationMode === "bitmap" || this.#presentationMode === "main-canvas") {
       this.outputCanvas.width = width;
       this.outputCanvas.height = height;
     }
@@ -309,8 +409,13 @@ export class SubtileRendererController {
     await this.#sendAck({ type: "resize", id: this.#nextRequestId(), width, height, storageWidth, storageHeight });
   }
 
-  async setVideoColorSpace(videoColorSpace: VideoColorSpace): Promise<void> {
-    const message: RendererSetVideoColorSpaceMessage = { type: "set-video-color-space", id: this.#nextRequestId(), videoColorSpace };
+  async setVideoColorSpace(videoColorSpace: VideoColorSpace, fullRange = false): Promise<void> {
+    const message: RendererSetVideoColorSpaceMessage = {
+      type: "set-video-color-space",
+      id: this.#nextRequestId(),
+      videoColorSpace,
+      fullRange,
+    };
     await this.#sendAck(message);
   }
 
@@ -319,10 +424,16 @@ export class SubtileRendererController {
   }
 
   async reset(): Promise<void> {
+    if (this.#presentationMode === "main-canvas" && this.#output2dContext) {
+      this.#output2dContext.clearRect(0, 0, this.outputCanvas.width, this.outputCanvas.height);
+    }
     await this.#sendAck({ type: "reset", id: this.#nextRequestId() });
   }
 
   async freeTrack(): Promise<void> {
+    if (this.#presentationMode === "main-canvas" && this.#output2dContext) {
+      this.#output2dContext.clearRect(0, 0, this.outputCanvas.width, this.outputCanvas.height);
+    }
     await this.#sendAck({ type: "free-track", id: this.#nextRequestId() });
   }
 
@@ -336,12 +447,44 @@ export class SubtileRendererController {
     }
 
     this.#destroyed = true;
+    this.#backend = undefined;
+    this.#wasmVariant = undefined;
+    this.#hasFrameAtlas = false;
     this.#threadCount = undefined;
     this.worker.removeEventListener("message", this.#handleMessage);
     this.worker.removeEventListener("error", this.#handleWorkerError);
     this.worker.removeEventListener("messageerror", this.#handleWorkerError);
     this.worker.terminate();
     this.#rejectPending(new Error("renderer controller destroyed"));
+  }
+
+  #paintDirtyRect(payload: RendererDirtyRectPayload): void {
+    const ctx = this.#output2dContext;
+    if (!ctx) {
+      return;
+    }
+
+    if (this.outputCanvas.width !== payload.width || this.outputCanvas.height !== payload.height) {
+      this.outputCanvas.width = payload.width;
+      this.outputCanvas.height = payload.height;
+    }
+
+    const w = payload.dirtyX1 - payload.dirtyX0;
+    const h = payload.dirtyY1 - payload.dirtyY0;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+
+    if (!payload.hasContent || !payload.buffer) {
+      if (payload.hadPrevious) {
+        ctx.clearRect(payload.dirtyX0, payload.dirtyY0, w, h);
+      }
+      return;
+    }
+
+    const pixels = new Uint8ClampedArray(payload.buffer);
+    const imageData = new ImageData(pixels, w, h);
+    ctx.putImageData(imageData, payload.dirtyX0, payload.dirtyY0);
   }
 
   #sendAck(message: RendererMessage, transfer: Transferable[] = []): Promise<RendererAckResponse> {
@@ -377,8 +520,18 @@ export class SubtileRendererController {
     return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   }
 
-  #createRenderCanvas(width: number, height: number, presentationMode: RendererPresentationMode | "auto"): { canvas: OffscreenCanvas; mode: RendererPresentationMode } {
-    if (presentationMode !== "bitmap" && typeof this.outputCanvas.transferControlToOffscreen === "function") {
+  #createRenderCanvas(
+    width: number,
+    height: number,
+    presentationMode: RendererPresentationMode | "auto",
+  ): { canvas?: OffscreenCanvas; mode: RendererPresentationMode } {
+    if (presentationMode === "main-canvas") {
+      return this.#setupMainCanvas(width, height);
+    }
+
+    const hasOffscreen = typeof OffscreenCanvas === "function";
+
+    if (presentationMode !== "bitmap" && hasOffscreen && typeof this.outputCanvas.transferControlToOffscreen === "function") {
       try {
         this.outputCanvas.width = width;
         this.outputCanvas.height = height;
@@ -389,28 +542,50 @@ export class SubtileRendererController {
         if (presentationMode === "direct") {
           throw new Error("canvas cannot be transferred to a worker");
         }
-
-        // fall through to the compatibility presentation path
       }
     }
 
-    let context: ImageBitmapRenderingContext | null = null;
+    if (hasOffscreen) {
+      let context: ImageBitmapRenderingContext | null;
+      try {
+        context = this.outputCanvas.getContext("bitmaprenderer");
+      } catch {
+        context = null;
+      }
 
-    try {
-      context = this.outputCanvas.getContext("bitmaprenderer");
-    } catch {
-      context = null;
+      if (context) {
+        this.outputCanvas.width = width;
+        this.outputCanvas.height = height;
+        this.#outputContext = context;
+        this.#presentationMode = "bitmap";
+        return { canvas: new OffscreenCanvas(width, height), mode: "bitmap" };
+      }
     }
 
-    if (!context) {
+    if (presentationMode === "bitmap") {
       throw new Error("canvas cannot be transferred to a worker and ImageBitmapRenderingContext is unavailable");
+    }
+
+    return this.#setupMainCanvas(width, height);
+  }
+
+  #setupMainCanvas(width: number, height: number): { mode: RendererPresentationMode } {
+    let ctx: CanvasRenderingContext2D | null;
+    try {
+      ctx = this.outputCanvas.getContext("2d", { alpha: true, desynchronized: false });
+    } catch {
+      ctx = null;
+    }
+
+    if (!ctx) {
+      throw new Error("Canvas 2D fallback context is unavailable");
     }
 
     this.outputCanvas.width = width;
     this.outputCanvas.height = height;
-    this.#outputContext = context;
-    this.#presentationMode = "bitmap";
-    return { canvas: new OffscreenCanvas(width, height), mode: "bitmap" };
+    this.#output2dContext = ctx;
+    this.#presentationMode = "main-canvas";
+    return { mode: "main-canvas" };
   }
 
   #assertActive(): void {

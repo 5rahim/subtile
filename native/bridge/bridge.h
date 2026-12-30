@@ -141,6 +141,7 @@ int subtile_renderer_reload_fonts(SubtileRenderer *renderer);
 int subtile_renderer_set_default_font(SubtileRenderer *renderer, const char *name, int name_size);
 int subtile_renderer_set_fallback_font(SubtileRenderer *renderer, const char *name, int name_size, const unsigned char *data, int data_size);
 int subtile_renderer_add_font(SubtileRenderer *renderer, const char *name, int name_size, const unsigned char *data, int data_size);
+int subtile_renderer_add_font_owned(SubtileRenderer *renderer, const char *name, int name_size, unsigned char *data, int data_size);
 int subtile_renderer_create_track(SubtileRenderer *renderer);
 int subtile_renderer_load_track(SubtileRenderer *renderer, const unsigned char *data, int data_size);
 int subtile_renderer_process_data(SubtileRenderer *renderer, const unsigned char *data, int data_size);
@@ -168,6 +169,21 @@ int subtile_renderer_remove_all_events(SubtileRenderer *renderer);
 int subtile_renderer_style_override(SubtileRenderer *renderer, const void *style, int bits, double font_scale);
 int subtile_renderer_style_override_from_index(SubtileRenderer *renderer, int index, int bits, double font_scale);
 int subtile_renderer_disable_style_override(SubtileRenderer *renderer);
+
+int subtile_renderer_has_frame_atlas(void);
+int subtile_renderer_pack_atlas(SubtileRenderer *renderer, const void *image_ptr, int max_size, int padding, int max_pages, int32_t *out_header);
+void subtile_renderer_atlas_reset(SubtileRenderer *renderer);
+int subtile_renderer_composite_rgba_dirty(SubtileRenderer *renderer, const void *image_ptr, int canvas_w, int canvas_h, const float *color_matrix, const float *color_offset, int32_t *out_state);
+int subtile_renderer_prune_events(SubtileRenderer *renderer, double deadline_seconds);
+int subtile_renderer_configure_prune(SubtileRenderer *renderer, double delay_seconds);
+int subtile_renderer_splice_events(SubtileRenderer *renderer, int first_eid, int n_remove, const char *data, int data_size);
+int subtile_renderer_set_style_line(SubtileRenderer *renderer, int sid, const char *data, int data_size);
+int subtile_renderer_reset_layout_state(SubtileRenderer *renderer);
+int subtile_renderer_events_modified(SubtileRenderer *renderer, int first_eid);
+int subtile_renderer_event_time_range(SubtileRenderer *renderer, int32_t *out_range_ms);
+int subtile_renderer_missing_font_count(SubtileRenderer *renderer);
+int subtile_renderer_get_missing_font(SubtileRenderer *renderer, int index, char *out_name, int out_cap, int32_t *out_meta);
+void subtile_renderer_clear_missing_fonts(SubtileRenderer *renderer);
 
 #ifdef __cplusplus
 }

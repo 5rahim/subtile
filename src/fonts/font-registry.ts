@@ -31,12 +31,20 @@ export class FontRegistry {
     }
 
     const storedFont: StoredFont = { canonicalName: resolvedName, data };
-    const aliases = new Set<string>([entry.name, ...embeddedNames, ...(entry.aliases ?? [])]);
+    const primaryNames = new Set<string>([entry.name, ...embeddedNames]);
 
-    for (const alias of aliases) {
+    for (const primary of primaryNames) {
+      const normalizedPrimary = normalizeFontName(primary);
+
+      if (normalizedPrimary) {
+        this.#fonts.set(normalizedPrimary, storedFont);
+      }
+    }
+
+    for (const alias of entry.aliases ?? []) {
       const normalizedAlias = normalizeFontName(alias);
 
-      if (normalizedAlias) {
+      if (normalizedAlias && !this.#fonts.has(normalizedAlias)) {
         this.#fonts.set(normalizedAlias, storedFont);
       }
     }
@@ -105,50 +113,146 @@ export class FontRegistry {
 
 export function extractAssFontNames(ass: string): string[] {
   const fontNames = new Set<string>();
-  let section = "";
-  let styleFormat: readonly string[] = [];
-  let eventFormat: readonly string[] = [];
+  const len = ass.length;
+  let styleFontNameIndex = -1;
+  let styleFieldCount = 0;
+  let pos = 0;
+  let section = 0; // 0: other, 1: styles, 2: events
 
-  for (const rawLine of ass.split(/\r\n|\n|\r/u)) {
-    const line = rawLine.trim();
+  while (pos < len) {
+    let lfPos = ass.indexOf("\n", pos);
+    if (lfPos < 0) {
+      lfPos = len;
+    }
 
-    if (!line || line.startsWith(";")) {
+    let lineEnd = lfPos;
+    if (lineEnd > pos && ass.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd -= 1;
+    }
+
+    const nextPos = lfPos + 1;
+    let start = pos;
+    let end = lineEnd;
+    pos = nextPos;
+
+    while (start < end && isAssWhitespace(ass.charCodeAt(start))) {
+      start += 1;
+    }
+    while (end > start && isAssWhitespace(ass.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+    if (start >= end || ass.charCodeAt(start) === 59 /* ; */) {
       continue;
     }
 
-    const sectionMatch = /^\[([^\]]+)\]$/u.exec(line);
-
-    if (sectionMatch) {
-      section = sectionMatch[1]?.trim().toLowerCase() ?? "";
+    const first = ass.charCodeAt(start);
+    if (first === 91 /* [ */ && ass.charCodeAt(end - 1) === 93 /* ] */) {
+      const header = ass.slice(start + 1, end - 1).trim().toLowerCase();
+      section = header === "v4+ styles" || header === "v4 styles" ? 1 : header === "events" ? 2 : 0;
       continue;
     }
 
-    const { key, value } = parseAssKeyValue(line);
-
-    if (!key) {
-      continue;
-    }
-
-    if (section === "v4+ styles" || section === "v4 styles") {
-      if (key === "format") {
-        styleFormat = parseFormat(value);
-      } else if (key === "style") {
-        const fontName = readFormattedField(value, styleFormat, "fontname");
-
+    if (section === 1) {
+      const colon = ass.indexOf(":", start);
+      if (colon < 0 || colon >= end) {
+        continue;
+      }
+      let keyEnd = colon;
+      while (keyEnd > start && isAssWhitespace(ass.charCodeAt(keyEnd - 1))) {
+        keyEnd -= 1;
+      }
+      const keyLen = keyEnd - start;
+      let valStart = colon + 1;
+      while (valStart < end && isAssWhitespace(ass.charCodeAt(valStart))) {
+        valStart += 1;
+      }
+      if (keyLen === 6 && startsWithIgnoreCase(ass, start, "format")) {
+        const format = parseFormat(ass.slice(valStart, end));
+        styleFieldCount = format.length;
+        styleFontNameIndex = format.indexOf("fontname");
+      } else if (keyLen === 5 && startsWithIgnoreCase(ass, start, "style") && styleFontNameIndex >= 0) {
+        const fontName = sliceCsvField(ass, valStart, end, styleFontNameIndex, styleFieldCount);
         if (fontName) {
           fontNames.add(fontName);
         }
       }
-    } else if (section === "events") {
-      if (key === "format") {
-        eventFormat = parseFormat(value);
-      } else if (key === "dialogue" || key === "comment") {
-        const text = readFormattedField(value, eventFormat, "text");
+      continue;
+    }
 
-        for (const fontName of extractOverrideFontNames(text)) {
-          fontNames.add(fontName);
+    if (section === 2) {
+      // Scan the Events section for \fn tags up to the next section header.
+      let eventsEnd = len;
+      let searchSec = ass.indexOf("\n[", start);
+      while (searchSec >= 0 && searchSec < len) {
+        const secEnd = ass.indexOf("\n", searchSec + 1);
+        const rawEnd = secEnd < 0 ? len : secEnd;
+        const sStart = searchSec + 1;
+        let sEnd = rawEnd > sStart && ass.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+        while (sEnd > sStart && isAssWhitespace(ass.charCodeAt(sEnd - 1))) {
+          sEnd -= 1;
+        }
+        if (sEnd > sStart && ass.charCodeAt(sEnd - 1) === 93 /* ] */) {
+          eventsEnd = searchSec;
+          break;
+        }
+        searchSec = secEnd < 0 ? -1 : ass.indexOf("\n[", secEnd);
+      }
+
+      if (ass.includes("\r", start) && !ass.includes("\n", start)) {
+        // Pure bare-CR fallback
+        const lines = ass.slice(start, eventsEnd).split("\r");
+        for (const rawLine of lines) {
+          const trimmed = rawLine.trim();
+          const low = trimmed.slice(0, 9).toLowerCase();
+          if (low.startsWith("dialogue:") || low.startsWith("comment:")) {
+            collectOverrideFontNames(trimmed, 0, trimmed.length, fontNames);
+          }
+        }
+      } else {
+        let fnPos = ass.indexOf("\\fn", start);
+        while (fnPos >= 0 && fnPos < eventsEnd) {
+          const openBrace = ass.lastIndexOf("{", fnPos);
+          const closeBrace = ass.lastIndexOf("}", fnPos);
+          if (openBrace > closeBrace && openBrace >= start) {
+            const lineStart = ass.lastIndexOf("\n", openBrace) + 1;
+            let ls = lineStart;
+            while (ls < openBrace && isAssWhitespace(ass.charCodeAt(ls))) {
+              ls += 1;
+            }
+            if (startsWithIgnoreCase(ass, ls, "dialogue:") || startsWithIgnoreCase(ass, ls, "comment:")) {
+              const blockClose = ass.indexOf("}", fnPos + 3);
+              const blockEnd = blockClose >= 0 && blockClose < eventsEnd ? blockClose : eventsEnd;
+              let nameStart = fnPos + 3;
+              let nameEnd = nameStart;
+              while (nameEnd < blockEnd) {
+                const ch = ass.charCodeAt(nameEnd);
+                if (ch === 92 /* \ */ || ch === 10 /* \n */ || ch === 13 /* \r */) {
+                  break;
+                }
+                nameEnd += 1;
+              }
+              while (nameStart < nameEnd && isAssWhitespace(ass.charCodeAt(nameStart))) {
+                nameStart += 1;
+              }
+              while (nameEnd > nameStart && isAssWhitespace(ass.charCodeAt(nameEnd - 1))) {
+                nameEnd -= 1;
+              }
+              if (nameStart < nameEnd) {
+                fontNames.add(ass.slice(nameStart, nameEnd));
+              }
+              fnPos = ass.indexOf("\\fn", nameEnd);
+              continue;
+            }
+          }
+          fnPos = ass.indexOf("\\fn", fnPos + 3);
         }
       }
+
+      if (eventsEnd >= len) {
+        break;
+      }
+      pos = eventsEnd + 1;
+      section = 0;
     }
   }
 
@@ -159,60 +263,94 @@ export function normalizeFontName(value: string): string {
   return value.trim().replace(/^@/u, "").replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
 }
 
-function parseAssKeyValue(line: string): { key: string; value: string } {
-  const separator = line.indexOf(":");
+function isAssWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 13 || code === 10 || code === 11 || code === 12 || code === 0xa0 || code === 0xfeff;
+}
 
-  if (separator < 0) {
-    return { key: "", value: "" };
+function startsWithIgnoreCase(source: string, offset: number, lowerTarget: string): boolean {
+  for (let i = 0; i < lowerTarget.length; i += 1) {
+    const ch = source.charCodeAt(offset + i);
+    const lower = ch >= 65 && ch <= 90 ? ch + 32 : ch;
+    if (lower !== lowerTarget.charCodeAt(i)) {
+      return false;
+    }
   }
-
-  return {
-    key: line.slice(0, separator).trim().toLowerCase(),
-    value: line.slice(separator + 1).trim(),
-  };
+  return true;
 }
 
 function parseFormat(value: string): string[] {
   return value.split(",").map((field) => field.trim().toLowerCase());
 }
 
-function readFormattedField(value: string, format: readonly string[], fieldName: string): string {
-  const index = format.indexOf(fieldName);
+function findCsvFieldRange(
+  source: string,
+  start: number,
+  end: number,
+  targetIndex: number,
+  expectedFields: number,
+): [number, number] | null {
+  let fieldStart = start;
+  for (let index = 0; index < targetIndex; index += 1) {
+    const comma = source.indexOf(",", fieldStart);
+    if (comma < 0 || comma >= end) {
+      return null;
+    }
+    fieldStart = comma + 1;
+  }
 
-  if (index < 0) {
+  if (expectedFields > 0 && targetIndex === expectedFields - 1) {
+    return [fieldStart, end];
+  }
+
+  const nextComma = source.indexOf(",", fieldStart);
+  const fieldEnd = nextComma >= 0 && nextComma < end ? nextComma : end;
+  return [fieldStart, fieldEnd];
+}
+
+function sliceCsvField(source: string, start: number, end: number, targetIndex: number, expectedFields: number): string {
+  const range = findCsvFieldRange(source, start, end, targetIndex, expectedFields);
+  if (!range) {
     return "";
   }
-
-  return splitAssFields(value, format.length)[index]?.trim() ?? "";
-}
-
-function splitAssFields(value: string, expectedFields: number): string[] {
-  const fields = value.split(",");
-
-  if (expectedFields <= 0 || fields.length <= expectedFields) {
-    return fields;
+  let s = range[0];
+  let e = range[1];
+  while (s < e && isAssWhitespace(source.charCodeAt(s))) {
+    s += 1;
   }
-
-  return [...fields.slice(0, expectedFields - 1), fields.slice(expectedFields - 1).join(",")];
+  while (e > s && isAssWhitespace(source.charCodeAt(e - 1))) {
+    e -= 1;
+  }
+  return s < e ? source.slice(s, e) : "";
 }
 
-function extractOverrideFontNames(text: string): string[] {
-  const fontNames: string[] = [];
-  const overrideBlocks = text.match(/\{[^}]*\}/gu) ?? [];
-
-  for (const block of overrideBlocks) {
-    const matches = block.matchAll(/\\fn([^\\}]*)/gu);
-
-    for (const match of matches) {
-      const fontName = match[1]?.trim() ?? "";
-
-      if (fontName) {
-        fontNames.push(fontName);
+function collectOverrideFontNames(source: string, start: number, end: number, out: Set<string>): void {
+  let pos = source.indexOf("{", start);
+  while (pos >= 0 && pos < end) {
+    const close = source.indexOf("}", pos + 1);
+    const blockEnd = close >= 0 && close < end ? close : end;
+    let fnPos = source.indexOf("\\fn", pos + 1);
+    while (fnPos >= 0 && fnPos < blockEnd) {
+      let nameStart = fnPos + 3;
+      let nameEnd = nameStart;
+      while (nameEnd < blockEnd && source.charCodeAt(nameEnd) !== 92 /* \ */) {
+        nameEnd += 1;
       }
+      while (nameStart < nameEnd && isAssWhitespace(source.charCodeAt(nameStart))) {
+        nameStart += 1;
+      }
+      while (nameEnd > nameStart && isAssWhitespace(source.charCodeAt(nameEnd - 1))) {
+        nameEnd -= 1;
+      }
+      if (nameStart < nameEnd) {
+        out.add(source.slice(nameStart, nameEnd));
+      }
+      fnPos = source.indexOf("\\fn", nameEnd);
     }
+    if (close < 0 || close >= end) {
+      break;
+    }
+    pos = source.indexOf("{", close + 1);
   }
-
-  return fontNames;
 }
 
 function cloneBinarySource(source: ArrayBuffer | ArrayBufferView): ArrayBuffer {

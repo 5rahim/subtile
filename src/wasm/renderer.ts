@@ -4,10 +4,11 @@ import type {
   SubtileStyle,
   SubtileStylePatch,
 } from "../ass/types";
+import type { MissingFontEntry, PackedAtlasResult, RgbaDirtyResult } from "../gpu/renderer-types";
 import { EventStringField, StyleStringField, SubtileNativeErrorCode, type NativeRendererSize, type NativeRenderResult, type SubtileWasmLoader, type SubtileWasmModule } from "./exports";
 import { SubtileNativeError } from "./errors";
 import { readAssEventLayout, readAssImageLayout, readAssStyleLayout, readAssTrackLayout, type AssEventLayout, type AssImageLayout, type AssStyleLayout, type AssTrackLayout } from "./layouts";
-import { type BinarySource, WasmHeap } from "./memory";
+import { type BinarySource, toUint8Array, WasmHeap, type WasmAllocation } from "./memory";
 
 export interface NativeRendererLayouts {
   readonly image: AssImageLayout;
@@ -20,6 +21,12 @@ export interface NativeRendererHostOptions extends NativeRendererSize {
   readonly module: SubtileWasmModule;
 }
 
+export function defaultMemoryLimits(): { readonly glyphLimit: number; readonly bitmapCacheLimit: number } {
+  const nav = typeof navigator !== "undefined" ? (navigator as { readonly deviceMemory?: number }) : undefined;
+  const lowMemory = typeof nav?.deviceMemory === "number" && nav.deviceMemory <= 2;
+  return lowMemory ? { glyphLimit: 1000, bitmapCacheLimit: 32 } : { glyphLimit: 8000, bitmapCacheLimit: 128 };
+}
+
 export async function loadSubtileWasm(loader: SubtileWasmLoader, options?: Record<string, unknown>): Promise<SubtileWasmModule> {
   return loader(options);
 }
@@ -29,7 +36,38 @@ export class NativeRendererHost {
   readonly heap: WasmHeap;
   readonly renderer: number;
   readonly layouts: NativeRendererLayouts;
+  #atlasHeaderAlloc: WasmAllocation | undefined;
+  #rgbaStateAlloc: WasmAllocation | undefined;
+  #colorTransformAlloc: WasmAllocation | undefined;
+  #timeRangeAlloc: WasmAllocation | undefined;
+  #fontNameAlloc: WasmAllocation | undefined;
+  #fontMetaAlloc: WasmAllocation | undefined;
   #destroyed = false;
+
+  readonly #atlasResult = {
+    status: 0,
+    instanceCount: 0,
+    instancesPtr: 0,
+    bufferPtr: 0,
+    width: 0,
+    height: 0,
+    pages: 0,
+    pixelsChanged: false,
+    instancesChanged: false,
+    dirtyBandCount: 0,
+    dirtyBandsPtr: 0,
+    reusedStatic: false,
+  };
+
+  readonly #rgbaResult = {
+    bufferPtr: 0,
+    dirtyX0: 0,
+    dirtyY0: 0,
+    dirtyX1: 0,
+    dirtyY1: 0,
+    hasContent: false,
+    hadPrevious: false,
+  };
 
   constructor(options: NativeRendererHostOptions) {
     this.module = options.module;
@@ -47,8 +85,45 @@ export class NativeRendererHost {
       return;
     }
 
+    if (this.#atlasHeaderAlloc) {
+      this.heap.free(this.#atlasHeaderAlloc);
+      this.#atlasHeaderAlloc = undefined;
+    }
+    if (this.#rgbaStateAlloc) {
+      this.heap.free(this.#rgbaStateAlloc);
+      this.#rgbaStateAlloc = undefined;
+    }
+    if (this.#colorTransformAlloc) {
+      this.heap.free(this.#colorTransformAlloc);
+      this.#colorTransformAlloc = undefined;
+    }
+    if (this.#timeRangeAlloc) {
+      this.heap.free(this.#timeRangeAlloc);
+      this.#timeRangeAlloc = undefined;
+    }
+    if (this.#fontNameAlloc) {
+      this.heap.free(this.#fontNameAlloc);
+      this.#fontNameAlloc = undefined;
+    }
+    if (this.#fontMetaAlloc) {
+      this.heap.free(this.#fontMetaAlloc);
+      this.#fontMetaAlloc = undefined;
+    }
+
     this.module._subtile_renderer_destroy(this.renderer);
     this.#destroyed = true;
+  }
+
+  get hasFrameAtlas(): boolean {
+    return this.module._subtile_renderer_has_frame_atlas?.() === 1 && typeof this.module._subtile_renderer_pack_atlas === "function";
+  }
+
+  get hasRgbaDirty(): boolean {
+    return typeof this.module._subtile_renderer_composite_rgba_dirty === "function";
+  }
+
+  get threadsSupported(): boolean {
+    return this.module._subtile_renderer_threads_supported() === 1;
   }
 
   resize(size: NativeRendererSize): void {
@@ -119,6 +194,22 @@ export class NativeRendererHost {
   }
 
   addFont(name: string, data: BinarySource): void {
+    if (typeof this.module._subtile_renderer_add_font_owned === "function") {
+      const bytes = toUint8Array(data);
+      const ptr = this.module._subtile_alloc(bytes.byteLength);
+
+      if (ptr > 0) {
+        this.heap.u8.set(bytes, ptr);
+        this.heap.withUtf8(name, (nameAllocation) => {
+          this.#assertSuccess(
+            "add font",
+            this.module._subtile_renderer_add_font_owned?.(this.renderer, nameAllocation.ptr, nameAllocation.size, ptr, bytes.byteLength) ?? 0,
+          );
+        });
+        return;
+      }
+    }
+
     this.heap.withUtf8(name, (nameAllocation) => {
       this.heap.withBytes(data, (dataAllocation) => {
         this.#assertSuccess(
@@ -127,6 +218,208 @@ export class NativeRendererHost {
         );
       });
     });
+  }
+
+  packAtlas(imagePtr: number, maxSize: number, padding: number, maxPages: number): PackedAtlasResult | null {
+    if (typeof this.module._subtile_renderer_pack_atlas !== "function") {
+      return null;
+    }
+
+    if (!this.#atlasHeaderAlloc) {
+      this.#atlasHeaderAlloc = this.heap.malloc(12 * 4);
+    }
+
+    const status = this.module._subtile_renderer_pack_atlas(this.renderer, imagePtr, maxSize, padding, maxPages, this.#atlasHeaderAlloc.ptr);
+    const i32 = this.heap.i32;
+    const base = this.#atlasHeaderAlloc.ptr >> 2;
+
+    if (status <= 0 || (i32[base] ?? 0) <= 0) {
+      return null;
+    }
+
+    const out = this.#atlasResult;
+    out.status = i32[base] ?? 0;
+    out.instanceCount = i32[base + 1] ?? 0;
+    out.instancesPtr = (i32[base + 2] ?? 0) >>> 0;
+    out.bufferPtr = (i32[base + 3] ?? 0) >>> 0;
+    out.width = i32[base + 4] ?? 0;
+    out.height = i32[base + 5] ?? 0;
+    out.pages = i32[base + 6] ?? 0;
+    out.pixelsChanged = (i32[base + 7] ?? 0) !== 0;
+    out.instancesChanged = (i32[base + 8] ?? 0) !== 0;
+    out.dirtyBandCount = i32[base + 9] ?? 0;
+    out.dirtyBandsPtr = (i32[base + 10] ?? 0) >>> 0;
+    out.reusedStatic = (i32[base + 11] ?? 0) !== 0;
+    return out;
+  }
+
+  resetAtlas(): void {
+    this.module._subtile_renderer_atlas_reset?.(this.renderer);
+  }
+
+  compositeRgbaDirty(
+    imagePtr: number,
+    canvasWidth: number,
+    canvasHeight: number,
+    colorMatrix?: Float32Array | null,
+    colorOffset?: Float32Array | null,
+  ): RgbaDirtyResult | null {
+    if (typeof this.module._subtile_renderer_composite_rgba_dirty !== "function") {
+      return null;
+    }
+
+    if (!this.#rgbaStateAlloc) {
+      this.#rgbaStateAlloc = this.heap.malloc(7 * 4);
+    }
+
+    let matrixPtr = 0;
+    let offsetPtr = 0;
+
+    if (colorMatrix && colorOffset && colorMatrix.length >= 9 && colorOffset.length >= 3) {
+      if (!this.#colorTransformAlloc) {
+        this.#colorTransformAlloc = this.heap.malloc(12 * 4);
+      }
+      const f32 = this.heap.f32;
+      const base = this.#colorTransformAlloc.ptr >> 2;
+      f32.set(colorMatrix.subarray(0, 9), base);
+      f32.set(colorOffset.subarray(0, 3), base + 9);
+      matrixPtr = this.#colorTransformAlloc.ptr;
+      offsetPtr = this.#colorTransformAlloc.ptr + 36;
+    }
+
+    const ok = this.module._subtile_renderer_composite_rgba_dirty(
+      this.renderer,
+      imagePtr,
+      canvasWidth,
+      canvasHeight,
+      matrixPtr,
+      offsetPtr,
+      this.#rgbaStateAlloc.ptr,
+    );
+
+    if (ok !== 1) {
+      return null;
+    }
+
+    const i32 = this.heap.i32;
+    const base = this.#rgbaStateAlloc.ptr >> 2;
+    const out = this.#rgbaResult;
+    out.bufferPtr = (i32[base] ?? 0) >>> 0;
+    out.dirtyX0 = i32[base + 1] ?? 0;
+    out.dirtyY0 = i32[base + 2] ?? 0;
+    out.dirtyX1 = i32[base + 3] ?? 0;
+    out.dirtyY1 = i32[base + 4] ?? 0;
+    out.hasContent = (i32[base + 5] ?? 0) !== 0;
+    out.hadPrevious = (i32[base + 6] ?? 0) !== 0;
+    return out;
+  }
+
+  pruneEvents(deadlineSeconds: number): void {
+    if (typeof this.module._subtile_renderer_prune_events === "function") {
+      this.#assertSuccess("prune events", this.module._subtile_renderer_prune_events(this.renderer, deadlineSeconds));
+    }
+  }
+
+  configurePrune(delaySeconds: number): void {
+    if (typeof this.module._subtile_renderer_configure_prune === "function") {
+      this.#assertSuccess("configure prune", this.module._subtile_renderer_configure_prune(this.renderer, delaySeconds));
+    }
+  }
+
+  spliceEvents(firstEid: number, removeCount: number, lines: string): number {
+    if (typeof this.module._subtile_renderer_splice_events !== "function") {
+      throw new SubtileNativeError("splice events", SubtileNativeErrorCode.Unsupported);
+    }
+
+    return this.heap.withUtf8(lines, ({ ptr, size }) => {
+      const added = this.module._subtile_renderer_splice_events?.(this.renderer, firstEid, removeCount, ptr, size) ?? -1;
+      if (added < 0) {
+        throw this.#nativeError("splice events");
+      }
+      return added;
+    });
+  }
+
+  setStyleLine(styleIndex: number, line: string): void {
+    if (typeof this.module._subtile_renderer_set_style_line !== "function") {
+      throw new SubtileNativeError("set style line", SubtileNativeErrorCode.Unsupported);
+    }
+
+    this.heap.withUtf8(line, ({ ptr, size }) => {
+      this.#assertSuccess("set style line", this.module._subtile_renderer_set_style_line?.(this.renderer, styleIndex, ptr, size) ?? 0);
+    });
+  }
+
+  resetLayoutState(): void {
+    this.module._subtile_renderer_reset_layout_state?.(this.renderer);
+  }
+
+  eventsModified(firstEid: number): void {
+    this.module._subtile_renderer_events_modified?.(this.renderer, firstEid);
+  }
+
+  getEventTimeRange(): { startSeconds: number; endSeconds: number } | null {
+    if (typeof this.module._subtile_renderer_event_time_range !== "function") {
+      return null;
+    }
+
+    if (!this.#timeRangeAlloc) {
+      this.#timeRangeAlloc = this.heap.malloc(8);
+    }
+
+    if (this.module._subtile_renderer_event_time_range(this.renderer, this.#timeRangeAlloc.ptr) !== 1) {
+      return null;
+    }
+
+    const i32 = this.heap.i32;
+    const base = this.#timeRangeAlloc.ptr >> 2;
+    return {
+      startSeconds: (i32[base] ?? 0) / 1000,
+      endSeconds: (i32[base + 1] ?? 0) / 1000,
+    };
+  }
+
+  drainMissingFonts(): MissingFontEntry[] {
+    if (
+      typeof this.module._subtile_renderer_missing_font_count !== "function" ||
+      typeof this.module._subtile_renderer_get_missing_font !== "function" ||
+      typeof this.module._subtile_renderer_clear_missing_fonts !== "function"
+    ) {
+      return [];
+    }
+
+    const count = this.module._subtile_renderer_missing_font_count(this.renderer);
+    if (count <= 0) {
+      return [];
+    }
+
+    if (!this.#fontNameAlloc) {
+      this.#fontNameAlloc = this.heap.malloc(128);
+    }
+    if (!this.#fontMetaAlloc) {
+      this.#fontMetaAlloc = this.heap.malloc(16);
+    }
+
+    const entries: MissingFontEntry[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const len = this.module._subtile_renderer_get_missing_font(this.renderer, i, this.#fontNameAlloc.ptr, 128, this.#fontMetaAlloc.ptr);
+      if (len <= 0) {
+        continue;
+      }
+
+      const i32 = this.heap.i32;
+      const base = this.#fontMetaAlloc.ptr >> 2;
+      entries.push({
+        family: this.heap.readCString(this.#fontNameAlloc.ptr, 128),
+        codepoint: (i32[base] ?? 0) >>> 0,
+        bold: (i32[base + 1] ?? 0) >>> 0,
+        italic: (i32[base + 2] ?? 0) >>> 0,
+        stage: (i32[base + 3] ?? 0) >>> 0,
+      });
+    }
+
+    this.module._subtile_renderer_clear_missing_fonts(this.renderer);
+    return entries;
   }
 
   setFallbackFont(name: string, data: BinarySource): void {
@@ -227,8 +520,14 @@ export class NativeRendererHost {
 
   createEvent(event: SubtileEventPatch = {}): number {
     const index = this.allocEvent();
-    this.setEvent(index, event);
+    this.#writeEvent(index, this.eventPointer(index), event);
     return index;
+  }
+
+  createEvents(events: readonly SubtileEventPatch[]): void {
+    for (const event of events) {
+      this.createEvent(event);
+    }
   }
 
   allocStyle(): number {
@@ -273,6 +572,7 @@ export class NativeRendererHost {
 
   setEvent(index: number, event: SubtileEventPatch): void {
     this.#writeEvent(index, this.eventPointer(index), event);
+    this.eventsModified(index);
   }
 
   stylePointer(index: number): number {
@@ -305,6 +605,7 @@ export class NativeRendererHost {
 
   setStyle(index: number, style: SubtileStylePatch): void {
     this.#writeStyle(index, this.stylePointer(index), style);
+    this.eventsModified(0);
   }
 
   setEventText(index: number, text: string): void {
@@ -339,19 +640,29 @@ export class NativeRendererHost {
     this.#assertSuccess("remove all events", this.module._subtile_renderer_remove_all_events(this.renderer));
   }
 
-  applyStyleOverride(stylePointer: number, bits = 0, fontScale = 0.3): void {
+  applyStyleOverride(stylePointer: number, bits = 0, fontScale = 1): void {
     this.#assertSuccess("apply style override", this.module._subtile_renderer_style_override(this.renderer, stylePointer, bits, fontScale));
   }
 
-  applyStyleOverrideFromIndex(index: number, bits = 0, fontScale = 0.3): void {
+  applyStyleOverrideFromIndex(index: number, bits = 0, fontScale = 1): void {
     this.#assertSuccess(
       "apply style override from index",
       this.module._subtile_renderer_style_override_from_index(this.renderer, index, bits, fontScale),
     );
   }
 
-  disableStyleOverride(): void {
-    this.#assertSuccess("disable style override", this.module._subtile_renderer_disable_style_override(this.renderer));
+  overrideStyle(style: SubtileStylePatch, bits = 0, fontScale = 1): void {
+    const index = this.createStyle(style);
+
+    try {
+      this.applyStyleOverrideFromIndex(index, bits, fontScale);
+    } finally {
+      this.removeStyle(index);
+    }
+  }
+
+  clearStyleOverride(): void {
+    this.#assertSuccess("clear style override", this.module._subtile_renderer_disable_style_override(this.renderer));
   }
 
   #readLayouts(): NativeRendererLayouts {
@@ -527,11 +838,13 @@ export class NativeRendererHost {
 }
 
 function writeInt64(view: DataView, byteOffset: number, value: number, fieldName: string): void {
-  if (!Number.isSafeInteger(value)) {
-    throw new TypeError(`${fieldName} must be a safe integer`);
+  const rounded = Math.round(value);
+
+  if (!Number.isSafeInteger(rounded)) {
+    throw new TypeError(`${fieldName} must be a finite number of milliseconds`);
   }
 
-  view.setBigInt64(byteOffset, BigInt(value), true);
+  view.setBigInt64(byteOffset, BigInt(rounded), true);
 }
 
 function writeInt32IfPresent(view: DataView, byteOffset: number, value: number | undefined): void {

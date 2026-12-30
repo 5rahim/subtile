@@ -1,14 +1,27 @@
 import { createSubtileWorker, SubtileRendererController } from "../worker/controller";
 import type { SubtileEvent, SubtileEventPatch, SubtileStyle, SubtileStylePatch } from "../ass/types";
 import type { RendererFontAttachment, RendererPresentationMode, RendererRuntimeOptions } from "../worker/protocol";
-import { shouldUseDirectHeapUpload, type ActiveTextureUploadMode, type TextureUploadMode } from "../gpu/webgl2-ass-renderer";
+import { shouldUseDirectHeapUpload } from "../gpu/webgl2-ass-renderer";
+import type {
+  ActiveRenderBackend,
+  ActiveTextureUploadMode,
+  ActiveWasmVariant,
+  MissingFontEntry,
+  RenderBackend,
+  TextureUploadMode,
+  WasmVariant,
+} from "../gpu/renderer-types";
 import type { VideoColorSpace } from "../gpu/color";
 import { FontRegistry } from "../fonts/font-registry";
+import { collectCodepoints, matchFontSubsets, type AvailableFontEntry, type FontSourceBytes } from "../fonts/font-subsets";
+import type { WasmVariantUrls } from "../wasm/variants";
 
 export interface SubtileVideoRendererOptions {
-  readonly video: HTMLVideoElement;
+  readonly video?: HTMLVideoElement;
   readonly outputCanvas: HTMLCanvasElement;
   readonly wasmModuleUrl: string;
+  readonly wasmVariant?: WasmVariant;
+  readonly wasmVariantUrls?: WasmVariantUrls;
   readonly wasmLoaderOptions?: Record<string, unknown>;
   readonly suppressWasmStderr?: boolean;
   readonly worker?: Worker;
@@ -17,8 +30,10 @@ export interface SubtileVideoRendererOptions {
   readonly defaultFont?: string;
   readonly fallbackFont?: RendererFontAttachment;
   readonly fonts?: readonly RendererFontAttachment[];
+  readonly availableFonts?: Readonly<Record<string, AvailableFontEntry>>;
   readonly logLevel?: number;
   readonly memoryLimits?: { readonly glyphLimit: number; readonly bitmapCacheLimit: number };
+  readonly backend?: RenderBackend;
   readonly uploadMode?: TextureUploadMode;
   readonly presentationMode?: RendererPresentationMode | "auto";
   readonly autoStart?: boolean;
@@ -28,6 +43,11 @@ export interface SubtileVideoRendererOptions {
   readonly prescaleFactor?: number;
   readonly prescaleHeightLimit?: number;
   readonly maxRenderHeight?: number;
+  readonly onRender?: (mediaTimeSeconds: number, renderDurationMs: number, imageCount: number) => void;
+  readonly onMissingFont?: (fonts: readonly MissingFontEntry[]) => void;
+  readonly resolveFont?: (font: MissingFontEntry) => Promise<ArrayBuffer | null | undefined>;
+  readonly onError?: (error: Error) => void;
+  readonly onBackendChange?: (backend: ActiveRenderBackend, wasmVariant: ActiveWasmVariant | null) => void;
 }
 
 export interface SubtileVideoRendererMetrics {
@@ -38,6 +58,8 @@ export interface SubtileVideoRendererMetrics {
   readonly visibilityPaused: boolean;
   readonly lastMediaTimeSeconds: number | null;
   readonly schedulerMode: SchedulerMode;
+  readonly backend: ActiveRenderBackend | null;
+  readonly wasmVariant: ActiveWasmVariant | null;
   readonly threadCount: number | null;
   readonly uploadMode: ActiveTextureUploadMode;
   readonly lastRenderDurationMs: number | null;
@@ -55,6 +77,17 @@ interface RenderSize {
   readonly storageWidth: number;
   readonly storageHeight: number;
   readonly displayRect: VideoDisplayRect;
+}
+
+export interface SubtileSurfaceSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SubtileRenderRequest {
+  readonly width?: number;
+  readonly height?: number;
+  readonly force?: boolean;
 }
 
 export interface VideoDisplayRect {
@@ -88,21 +121,36 @@ interface VideoFrameSchedulingElement {
 
 type SchedulerMode = "rvfc" | "raf";
 
+const stuckRenderMs = 10_000;
+
 export class SubtileVideoRenderer {
-  video: HTMLVideoElement;
+  video: HTMLVideoElement | undefined;
   readonly outputCanvas: HTMLCanvasElement;
   readonly controller: SubtileRendererController;
-  readonly timeOffsetSeconds: number;
   readonly lateFrameThresholdMs: number;
   readonly pauseWhenDocumentHidden: boolean;
   readonly prescaleFactor: number;
   readonly prescaleHeightLimit: number;
   readonly maxRenderHeight: number;
   readonly #encoder = new TextEncoder();
+  readonly #availableFonts = new Map<string, AvailableFontEntry>();
+  readonly #fetchedFontKeys = new Set<string>();
+  readonly #resolveFont?: (font: MissingFontEntry) => Promise<ArrayBuffer | null | undefined>;
+  readonly #onError?: (error: Error) => void;
+  readonly #onRender?: (mediaTimeSeconds: number, renderDurationMs: number, imageCount: number) => void;
+  readonly #onMissingFont?: (fonts: readonly MissingFontEntry[]) => void;
+  readonly #onBackendChange?: (backend: ActiveRenderBackend, wasmVariant: ActiveWasmVariant | null) => void;
+  #lastTrackText = "";
   #resizeObserver: ResizeObserver | undefined;
   #running = false;
   #destroyed = false;
-  #renderInFlight = false;
+  #flushing: Promise<void> | undefined;
+  #timeOffsetSeconds: number;
+  #requestedTimeSeconds: number | null = null;
+  #frameSize: SubtileSurfaceSize | undefined;
+  #fixedSize: SubtileSurfaceSize | undefined;
+  #measuredPixelRatio = 0;
+  #sizeStale = true;
   #videoFrameHandle: number | undefined;
   #animationFrameHandle: number | undefined;
   #currentRenderSize: RenderSize | undefined;
@@ -125,40 +173,64 @@ export class SubtileVideoRenderer {
     this.video = options.video;
     this.outputCanvas = options.outputCanvas;
     this.controller = controller;
-    this.timeOffsetSeconds = options.timeOffsetSeconds ?? 0;
+    this.#timeOffsetSeconds = options.timeOffsetSeconds ?? 0;
     this.lateFrameThresholdMs = normalizeLateFrameThreshold(options.lateFrameThresholdMs);
     this.pauseWhenDocumentHidden = options.pauseWhenDocumentHidden ?? true;
     this.prescaleFactor = options.prescaleFactor ?? 1;
     this.prescaleHeightLimit = options.prescaleHeightLimit ?? 1080;
     this.maxRenderHeight = options.maxRenderHeight ?? 0;
+    this.#onRender = options.onRender;
+    this.#onMissingFont = options.onMissingFont;
+    this.#resolveFont = options.resolveFont;
+    this.#onError = options.onError;
+    this.#onBackendChange = options.onBackendChange;
+    if (options.availableFonts) {
+      for (const [name, entry] of Object.entries(options.availableFonts)) {
+        this.#availableFonts.set(name.trim().toLowerCase(), entry);
+      }
+    }
     this.#activeUploadMode = shouldUseDirectHeapUpload(options.uploadMode ?? "auto") ? "direct" : "copy";
   }
 
   static async create(options: SubtileVideoRendererOptions): Promise<SubtileVideoRenderer> {
-    await waitForMetadata(options.video);
     const worker = options.worker ?? createSubtileWorker(options.workerUrl);
-    const controller = new SubtileRendererController({ worker, outputCanvas: options.outputCanvas });
+    const controller = new SubtileRendererController({
+      worker,
+      outputCanvas: options.outputCanvas,
+    });
     const renderer = new SubtileVideoRenderer(options, controller);
     const size = renderer.measureRenderSize();
     renderer.syncOutputCanvasDisplay(size.displayRect);
 
-    await controller.init({
-      wasmModuleUrl: options.wasmModuleUrl,
-      wasmLoaderOptions: options.wasmLoaderOptions,
-      suppressWasmStderr: options.suppressWasmStderr,
-      width: size.width,
-      height: size.height,
-      storageWidth: size.storageWidth,
-      storageHeight: size.storageHeight,
-      threadCount: options.threadCount,
-      defaultFont: options.defaultFont,
-      fallbackFont: options.fallbackFont,
-      fonts: options.fonts,
-      logLevel: options.logLevel,
-      memoryLimits: options.memoryLimits,
-      uploadMode: options.uploadMode,
-      presentationMode: options.presentationMode,
-    });
+    try {
+      await controller.init({
+        wasmModuleUrl: options.wasmModuleUrl,
+        wasmVariant: options.wasmVariant,
+        wasmVariantUrls: options.wasmVariantUrls,
+        wasmLoaderOptions: options.wasmLoaderOptions,
+        suppressWasmStderr: options.suppressWasmStderr,
+        width: size.width,
+        height: size.height,
+        storageWidth: size.storageWidth,
+        storageHeight: size.storageHeight,
+        threadCount: options.threadCount,
+        defaultFont: options.defaultFont,
+        fallbackFont: options.fallbackFont,
+        fonts: options.fonts,
+        logLevel: options.logLevel,
+        memoryLimits: options.memoryLimits,
+        backend: options.backend,
+        uploadMode: options.uploadMode,
+        presentationMode: options.presentationMode,
+      });
+    } catch (error) {
+      await controller.destroy();
+      throw error;
+    }
+
+    if (controller.backend) {
+      renderer.#onBackendChange?.(controller.backend, controller.wasmVariant ?? null);
+    }
 
     renderer.#currentRenderSize = size;
     renderer.attachResizeHandling();
@@ -180,6 +252,8 @@ export class SubtileVideoRenderer {
       visibilityPaused: this.isVisibilityPaused(),
       lastMediaTimeSeconds: this.#lastMediaTimeSeconds,
       schedulerMode: this.schedulerMode,
+      backend: this.controller.backend ?? null,
+      wasmVariant: this.controller.wasmVariant ?? null,
       threadCount: this.controller.threadCount ?? null,
       uploadMode: this.#activeUploadMode,
       lastRenderDurationMs: this.#lastRenderDurationMs,
@@ -193,7 +267,20 @@ export class SubtileVideoRenderer {
   }
 
   get schedulerMode(): SchedulerMode {
-    return supportsVideoFrameScheduling(this.video) ? "rvfc" : "raf";
+    return this.video && supportsVideoFrameScheduling(this.video) ? "rvfc" : "raf";
+  }
+
+  get timeOffsetSeconds(): number {
+    return this.#timeOffsetSeconds;
+  }
+
+  set timeOffsetSeconds(value: number) {
+    if (this.#timeOffsetSeconds === value) {
+      return;
+    }
+
+    this.#timeOffsetSeconds = value;
+    void this.repaint();
   }
 
   async loadTrack(ass: ArrayBuffer, fonts: readonly RendererFontAttachment[] = []): Promise<void> {
@@ -201,9 +288,40 @@ export class SubtileVideoRenderer {
   }
 
   async loadTrackText(ass: string, fonts: readonly RendererFontAttachment[] | FontRegistry = []): Promise<void> {
+    this.#lastTrackText = ass;
     const bytes = this.#encoder.encode(ass);
     const attachments = fonts instanceof FontRegistry ? fonts.attachmentsForAss(ass) : fonts;
     await this.loadTrack(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), attachments);
+  }
+
+  async preloadTrack(ass: ArrayBuffer, fonts: readonly RendererFontAttachment[] = []): Promise<void> {
+    await this.controller.preloadTrack(ass, fonts);
+  }
+
+  async preloadTrackText(ass: string, fonts: readonly RendererFontAttachment[] | FontRegistry = []): Promise<void> {
+    this.#lastTrackText = ass;
+    await this.controller.preloadTrackText(ass, fonts);
+  }
+
+  async activatePreloadedTrack(): Promise<void> {
+    await this.controller.activatePreloadedTrack();
+  }
+
+  async pruneEvents(deadlineSeconds: number): Promise<void> {
+    await this.controller.pruneEvents(deadlineSeconds);
+  }
+
+  async configurePrune(delaySeconds: number): Promise<void> {
+    await this.controller.configurePrune(delaySeconds);
+  }
+
+  presentVideoFrame(frame: { readonly timestamp: number; readonly displayWidth: number; readonly displayHeight: number }): void {
+    const mediaTimeSeconds = frame.timestamp / 1_000_000;
+    void this.queueRender(mediaTimeSeconds, {
+      mediaTime: mediaTimeSeconds,
+      width: frame.displayWidth,
+      height: frame.displayHeight,
+    });
   }
 
   async loadTrackUrl(url: string, fonts: readonly RendererFontAttachment[] | FontRegistry = []): Promise<void> {
@@ -236,6 +354,10 @@ export class SubtileVideoRenderer {
 
   async createEvent(event: SubtileEventPatch = {}): Promise<number> {
     return this.controller.createEvent(event);
+  }
+
+  async createEvents(events: readonly SubtileEventPatch[]): Promise<void> {
+    await this.controller.createEvents(events);
   }
 
   async getEvents(): Promise<readonly SubtileEvent[]> {
@@ -278,16 +400,16 @@ export class SubtileVideoRenderer {
     await this.controller.removeStyle(index);
   }
 
-  async styleOverride(style: SubtileStylePatch, bits = 0, fontScale = 0.3): Promise<void> {
-    await this.controller.styleOverride(style, bits, fontScale);
+  async setStyleOverride(style: SubtileStylePatch, bits = 0, fontScale = 1): Promise<void> {
+    await this.controller.setStyleOverride(style, bits, fontScale);
   }
 
-  async styleOverrideFromIndex(styleIndex: number, bits = 0, fontScale = 0.3): Promise<void> {
-    await this.controller.styleOverrideFromIndex(styleIndex, bits, fontScale);
+  async setStyleOverrideByIndex(styleIndex: number, bits = 0, fontScale = 1): Promise<void> {
+    await this.controller.setStyleOverrideByIndex(styleIndex, bits, fontScale);
   }
 
-  async disableStyleOverride(): Promise<void> {
-    await this.controller.disableStyleOverride();
+  async clearStyleOverride(): Promise<void> {
+    await this.controller.clearStyleOverride();
   }
 
   async setRenderOptions(options: RendererRuntimeOptions): Promise<void> {
@@ -295,9 +417,17 @@ export class SubtileVideoRenderer {
   }
 
   async renderFrame(force = false): Promise<void> {
-    const size = this.measureRenderSize();
-    await this.syncRenderSize(size);
-    await this.controller.render(this.video.currentTime + this.timeOffsetSeconds, force);
+    await this.syncRenderSize(this.measureRenderSize());
+    await this.controller.render((this.#currentTime() ?? 0) + this.#timeOffsetSeconds, force);
+  }
+
+  renderAt(mediaTimeSeconds: number, request: SubtileRenderRequest = {}): Promise<void> {
+    return this.queueRender(mediaTimeSeconds, { mediaTime: mediaTimeSeconds, width: request.width, height: request.height }, request.force);
+  }
+
+  repaint(force = false): Promise<void> {
+    const mediaTimeSeconds = this.#currentTime();
+    return mediaTimeSeconds === null ? Promise.resolve() : this.queueRender(mediaTimeSeconds, undefined, force);
   }
 
   async freeTrack(): Promise<void> {
@@ -309,13 +439,14 @@ export class SubtileVideoRenderer {
     const wasRunning = this.#running;
 
     this.stop();
-    this.#resizeObserver?.unobserve(this.video);
-    this.video.removeEventListener("loadedmetadata", this.#handleMetadata);
+    this.#detachListeners();
     this.video = video;
-    await waitForMetadata(this.video);
+    this.#frameSize = undefined;
     this.attachResizeHandling();
+    await this.updateVideoColorSpace();
+    await this.#remeasure();
 
-    if (wasRunning) {
+    if (wasRunning && !this.#isDestroyed()) {
       this.start();
     }
   }
@@ -336,16 +467,16 @@ export class SubtileVideoRenderer {
     this.cancelScheduledFrame();
   }
 
-  async resize(): Promise<void> {
-    const size = this.measureRenderSize();
-    await this.syncRenderSize(size);
+  resize(size?: SubtileSurfaceSize): Promise<void> {
+    this.#fixedSize = size;
+    return this.#remeasure();
   }
 
   async updateVideoColorSpace(): Promise<void> {
-    const videoColorSpace = detectVideoColorSpace(this.video);
+    const colorMetadata = this.video ? detectVideoColorMetadata(this.video) : null;
 
-    if (videoColorSpace) {
-      await this.controller.setVideoColorSpace(videoColorSpace);
+    if (colorMetadata) {
+      await this.controller.setVideoColorSpace(colorMetadata.videoColorSpace, colorMetadata.fullRange);
     }
   }
 
@@ -356,31 +487,85 @@ export class SubtileVideoRenderer {
 
     this.stop();
     this.#destroyed = true;
-    this.#resizeObserver?.disconnect();
-    this.video.removeEventListener("loadedmetadata", this.#handleMetadata);
-    removeDocumentVisibilityListener(this.#handleVisibilityChange);
+    this.#detachListeners();
     await this.controller.destroy();
   }
 
+  #detachListeners(): void {
+    this.#resizeObserver?.disconnect();
+    this.#resizeObserver = undefined;
+    this.video?.removeEventListener("loadedmetadata", this.#handleMetadata);
+    this.video?.removeEventListener("loadeddata", this.#handleLoadedData);
+    this.video?.removeEventListener("seeked", this.#handleSeeked);
+    this.video?.removeEventListener("timeupdate", this.#handlePausedTimeUpdate);
+    removeDocumentVisibilityListener(this.#handleVisibilityChange);
+  }
+
+  #remeasure(): Promise<void> {
+    this.#sizeStale = true;
+    return this.repaint(true);
+  }
+
+  #currentTime(): number | null {
+    return this.video ? this.video.currentTime : this.#requestedTimeSeconds;
+  }
+
+  #run(task: Promise<void>): void {
+    task.catch((error: unknown) => this.#report(error));
+  }
+
+  #report(error: unknown): void {
+    if (this.#destroyed) {
+      return;
+    }
+
+    if (this.controller.failed) {
+      this.stop();
+    }
+
+    this.#onError?.(error instanceof Error ? error : new Error(String(error)));
+  }
+
   private attachResizeHandling(): void {
-    this.video.addEventListener("loadedmetadata", this.#handleMetadata);
+    this.video?.addEventListener("loadedmetadata", this.#handleMetadata);
+    this.video?.addEventListener("loadeddata", this.#handleLoadedData);
+    this.video?.addEventListener("seeked", this.#handleSeeked);
+    this.video?.addEventListener("timeupdate", this.#handlePausedTimeUpdate);
     addDocumentVisibilityListener(this.#handleVisibilityChange);
 
     if (typeof ResizeObserver === "function") {
       this.#resizeObserver = new ResizeObserver(() => {
-        void this.resize();
+        void this.#remeasure();
       });
-      this.#resizeObserver.observe(this.video);
+      this.#resizeObserver.observe(this.video ?? this.outputCanvas);
     }
   }
 
   private measureRenderSize(metadata?: VideoFrameMetadataLike): RenderSize {
-    const storageWidth = Math.max(1, Math.round(firstPositive(metadata?.width, this.video.videoWidth)));
-    const storageHeight = Math.max(1, Math.round(firstPositive(metadata?.height, this.video.videoHeight)));
-    const displayRect = computeVideoDisplayRect(this.video, storageWidth, storageHeight);
+    if (metadata?.width && metadata.height) {
+      this.#frameSize = { width: metadata.width, height: metadata.height };
+    }
+
+    const frameWidth = Math.round(this.#frameSize?.width ?? this.video?.videoWidth ?? 0);
+    const frameHeight = Math.round(this.#frameSize?.height ?? this.video?.videoHeight ?? 0);
+    const displayRect = computeVideoDisplayRect(this.video ?? this.outputCanvas, frameWidth, frameHeight);
     const pixelRatio = firstPositive(globalThis.devicePixelRatio, 1);
-    const widthScale = storageWidth / Math.max(1, this.video.videoWidth || storageWidth);
-    const heightScale = storageHeight / Math.max(1, this.video.videoHeight || storageHeight);
+    this.#measuredPixelRatio = pixelRatio;
+
+    if (this.#fixedSize) {
+      const width = Math.max(1, Math.round(this.#fixedSize.width));
+      const height = Math.max(1, Math.round(this.#fixedSize.height));
+      return {
+        width,
+        height,
+        storageWidth: frameWidth || width,
+        storageHeight: frameHeight || height,
+        displayRect,
+      };
+    }
+
+    const widthScale = frameWidth && this.video?.videoWidth ? frameWidth / this.video.videoWidth : 1;
+    const heightScale = frameHeight && this.video?.videoHeight ? frameHeight / this.video.videoHeight : 1;
     const displayWidth = displayRect.width * widthScale * pixelRatio;
     const displayHeight = displayRect.height * heightScale * pixelRatio;
     const renderSize = computeSubtileRenderSize(displayWidth, displayHeight, {
@@ -391,11 +576,17 @@ export class SubtileVideoRenderer {
     const width = Math.max(1, Math.round(renderSize.width));
     const height = Math.max(1, Math.round(renderSize.height));
 
-    return { width, height, storageWidth, storageHeight, displayRect };
+    return {
+      width,
+      height,
+      storageWidth: frameWidth || width,
+      storageHeight: frameHeight || height,
+      displayRect,
+    };
   }
 
   private scheduleNextFrame(): void {
-    if (!this.#running || this.#destroyed || this.isVisibilityPaused()) {
+    if (!this.video || !this.#running || this.#destroyed || this.isVisibilityPaused()) {
       return;
     }
 
@@ -410,9 +601,9 @@ export class SubtileVideoRenderer {
   }
 
   private cancelScheduledFrame(): void {
-    const video = this.video as VideoFrameSchedulingElement;
+    const video = this.video as VideoFrameSchedulingElement | undefined;
 
-    if (this.#videoFrameHandle !== undefined && typeof video.cancelVideoFrameCallback === "function") {
+    if (this.#videoFrameHandle !== undefined && typeof video?.cancelVideoFrameCallback === "function") {
       video.cancelVideoFrameCallback(this.#videoFrameHandle);
     }
 
@@ -431,12 +622,24 @@ export class SubtileVideoRenderer {
       return false;
     }
 
-    await this.controller.resize(size.width, size.height, size.storageWidth, size.storageHeight);
     this.#currentRenderSize = size;
+
+    try {
+      await this.controller.resize(size.width, size.height, size.storageWidth, size.storageHeight);
+    } catch (error) {
+      this.#currentRenderSize = undefined;
+      this.#sizeStale = true;
+      throw error;
+    }
+
     return true;
   }
 
   private syncOutputCanvasDisplay(rect: VideoDisplayRect): void {
+    if (!this.video) {
+      return;
+    }
+
     const style = this.outputCanvas.style;
 
     style.width = `${String(Math.round(rect.width))}px`;
@@ -447,61 +650,102 @@ export class SubtileVideoRenderer {
     style.bottom = "auto";
   }
 
-  private queueRender(mediaTimeSeconds: number, metadata?: VideoFrameMetadataLike, force = false): void {
-    if (this.#destroyed || this.isVisibilityPaused()) {
-      return;
+  private queueRender(mediaTimeSeconds: number, metadata?: VideoFrameMetadataLike, force = false): Promise<void> {
+    if (this.#destroyed) {
+      return Promise.resolve();
     }
 
-    if (this.#pendingRender) {
+    this.#requestedTimeSeconds = mediaTimeSeconds;
+
+    if (this.isVisibilityPaused()) {
+      return Promise.resolve();
+    }
+
+    const replaced = this.#pendingRender;
+
+    if (replaced) {
       this.#droppedFrames += 1;
     }
 
-    this.#pendingRender = { mediaTimeSeconds, metadata, force: true };
-
-    if (!this.#renderInFlight) {
-      void this.flushRenderQueue();
-    }
+    this.#pendingRender = {
+      mediaTimeSeconds,
+      metadata: metadata ?? replaced?.metadata,
+      force: force || replaced?.force === true,
+    };
+    this.#flushing ??= this.#flushRenderQueue();
+    return this.#flushing;
   }
 
-  private async flushRenderQueue(): Promise<void> {
-    if (this.#renderInFlight) {
-      return;
-    }
-
-    this.#renderInFlight = true;
-
+  async #flushRenderQueue(): Promise<void> {
     try {
       while (this.#pendingRender && !this.#destroyed) {
         const request = this.#pendingRender;
         this.#pendingRender = undefined;
 
-        const size = this.measureRenderSize(request.metadata);
-        const resized = await this.syncRenderSize(size);
-        const renderStartedAt = performance.now();
-        this.#renderStartedAtMs = renderStartedAt;
-        const result = await this.controller.render(request.mediaTimeSeconds + this.timeOffsetSeconds, request.force || resized);
-        const turnaroundDurationMs = performance.now() - renderStartedAt;
-        this.#lastRenderDurationMs = result.renderDurationMs;
-        this.#averageRenderDurationMs = updateEstimatedDuration(this.#averageRenderDurationMs, result.renderDurationMs);
-        this.#lastTurnaroundDurationMs = turnaroundDurationMs;
-        this.#averageTurnaroundDurationMs = updateEstimatedDuration(this.#averageTurnaroundDurationMs, turnaroundDurationMs);
-        this.#lastMediaTimeSeconds = result.mediaTimeSeconds;
-        this.#activeUploadMode = result.uploadMode;
-
-        if (result.presented) {
-          this.#presentedFrames += 1;
-        } else {
-          this.#skippedFrames += 1;
+        try {
+          await this.#renderRequest(request);
+        } catch (error) {
+          this.#report(error);
         }
       }
     } finally {
-      this.#renderInFlight = false;
+      this.#flushing = undefined;
       this.#renderStartedAtMs = null;
-
-      if (this.#pendingRender && !this.#destroyed) {
-        void this.flushRenderQueue();
-      }
     }
+  }
+
+  async #renderRequest(request: PendingRenderRequest): Promise<void> {
+    const resized = this.#needsMeasure(request.metadata) && (await this.#syncMeasuredSize(request.metadata));
+    const renderStartedAt = performance.now();
+    this.#renderStartedAtMs = renderStartedAt;
+    const result = await this.#reportIfStuck(
+      request.mediaTimeSeconds,
+      this.controller.render(request.mediaTimeSeconds + this.#timeOffsetSeconds, request.force || resized),
+    );
+    const turnaroundDurationMs = performance.now() - renderStartedAt;
+    this.#lastRenderDurationMs = result.renderDurationMs;
+    this.#averageRenderDurationMs = updateEstimatedDuration(this.#averageRenderDurationMs, result.renderDurationMs);
+    this.#lastTurnaroundDurationMs = turnaroundDurationMs;
+    this.#averageTurnaroundDurationMs = updateEstimatedDuration(this.#averageTurnaroundDurationMs, turnaroundDurationMs);
+    this.#lastMediaTimeSeconds = result.mediaTimeSeconds;
+    this.#activeUploadMode = result.uploadMode;
+
+    if (result.presented) {
+      this.#presentedFrames += 1;
+      this.#onRender?.(result.mediaTimeSeconds, result.renderDurationMs, result.imageCount);
+    } else {
+      this.#skippedFrames += 1;
+    }
+
+    if (result.missingFonts && result.missingFonts.length > 0) {
+      this.#onMissingFont?.(result.missingFonts);
+      this.#run(this.#loadLazyFonts(result.missingFonts));
+    }
+  }
+
+  async #reportIfStuck<T>(mediaTimeSeconds: number, render: Promise<T>): Promise<T> {
+    const timer = setTimeout(() => {
+      this.#report(new Error(`subtitle frame at ${mediaTimeSeconds.toFixed(3)}s has not finished after ${String(stuckRenderMs / 1000)}s`));
+    }, stuckRenderMs);
+
+    try {
+      return await render;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #needsMeasure(metadata?: VideoFrameMetadataLike): boolean {
+    return (
+      this.#sizeStale ||
+      this.#measuredPixelRatio !== firstPositive(globalThis.devicePixelRatio, 1) ||
+      (!!metadata?.width && !!metadata.height && (metadata.width !== this.#frameSize?.width || metadata.height !== this.#frameSize.height))
+    );
+  }
+
+  #syncMeasuredSize(metadata?: VideoFrameMetadataLike): Promise<boolean> {
+    this.#sizeStale = false;
+    return this.syncRenderSize(this.measureRenderSize(metadata));
   }
 
   #handleVideoFrame: VideoFrameCallback = (now, metadata) => {
@@ -521,19 +765,78 @@ export class SubtileVideoRenderer {
       return;
     }
 
-    this.queueRender(metadata.mediaTime, metadata);
+    void this.queueRender(metadata.mediaTime, metadata);
   };
 
   #handleAnimationFrame = (): void => {
     this.#animationFrameHandle = undefined;
     this.scheduleNextFrame();
-    this.queueRender(this.video.currentTime);
+    void this.repaint();
   };
 
   #handleMetadata = (): void => {
-    void this.resize();
-    void this.updateVideoColorSpace();
+    this.#frameSize = undefined;
+    void this.#remeasure();
   };
+
+  #handleLoadedData = (): void => {
+    this.#run(this.updateVideoColorSpace().then(() => this.repaint(true)));
+  };
+
+  #handleSeeked = (): void => {
+    void this.repaint(true);
+  };
+
+  #handlePausedTimeUpdate = (): void => {
+    if (this.video?.paused) {
+      void this.repaint();
+    }
+  };
+
+  async #loadLazyFonts(missingFonts: readonly MissingFontEntry[]): Promise<void> {
+    const fonts = (await Promise.all(missingFonts.map((entry) => this.#findFont(entry)))).flat();
+
+    if (fonts.length === 0 || this.#isDestroyed()) {
+      return;
+    }
+
+    await this.controller.addFonts(fonts);
+    await this.repaint(true);
+  }
+
+  async #findFont(entry: MissingFontEntry): Promise<RendererFontAttachment[]> {
+    const family = entry.family.trim().toLowerCase();
+    const source = this.#availableFonts.get(family);
+    const key = source ? family : `${family}|${String(entry.bold)}|${String(entry.italic)}`;
+
+    if (!family || this.#fetchedFontKeys.has(key)) {
+      return [];
+    }
+
+    this.#fetchedFontKeys.add(key);
+
+    try {
+      if (!source) {
+        const data = await this.#resolveFont?.(entry);
+        return data ? [{ name: entry.family, data }] : [];
+      }
+
+      const codepoints = this.#lastTrackText ? collectCodepoints(this.#lastTrackText) : new Set<number>();
+      return await Promise.all(
+        matchFontSubsets(source, codepoints).map(async (subset) => ({
+          name: entry.family,
+          data: await readFontSource(subset.src),
+        })),
+      );
+    } catch (error) {
+      this.#report(error);
+      return [];
+    }
+  }
+
+  #isDestroyed(): boolean {
+    return this.#destroyed;
+  }
 
   #handleVisibilityChange = (): void => {
     if (!this.pauseWhenDocumentHidden) {
@@ -553,8 +856,9 @@ export class SubtileVideoRenderer {
 
     if (this.#running) {
       this.scheduleNextFrame();
-      this.queueRender(this.video.currentTime);
     }
+
+    void this.repaint();
   };
 
   private isVisibilityPaused(): boolean {
@@ -576,11 +880,7 @@ export function isLateVideoFrame(now: number, expectedDisplayTime: number | unde
   return now - expectedDisplayTime > finitePositiveOr(thresholdMs, 120);
 }
 
-export function isVideoRepaintDiscontinuity(
-  previousMediaTimeSeconds: number | null | undefined,
-  mediaTimeSeconds: number,
-  thresholdSeconds = 0.25,
-): boolean {
+export function isVideoRepaintDiscontinuity(previousMediaTimeSeconds: number | null | undefined, mediaTimeSeconds: number, thresholdSeconds = 0.25): boolean {
   if (
     typeof previousMediaTimeSeconds !== "number" ||
     !Number.isFinite(previousMediaTimeSeconds) ||
@@ -618,6 +918,8 @@ export function computeVideoDisplayRect(element: HTMLElement, videoWidth: number
 
 export function videoColorSpaceFromMatrix(matrix: string | null | undefined): VideoColorSpace | null {
   switch (matrix) {
+    case "bt2020-ncl":
+      return "BT2020";
     case "bt709":
       return "BT709";
     case "bt470bg":
@@ -660,43 +962,34 @@ export function computeSubtileRenderSize(width: number, height: number, options:
   return { width: width * (renderHeight / height), height: renderHeight };
 }
 
-function detectVideoColorSpace(video: HTMLVideoElement): VideoColorSpace | null {
+function detectVideoColorMetadata(video: HTMLVideoElement): { videoColorSpace: VideoColorSpace; fullRange: boolean } | null {
   if (typeof VideoFrame !== "function") {
     return null;
   }
 
   try {
     const frame = new VideoFrame(video);
-    const colorSpace = videoColorSpaceFromMatrix(frame.colorSpace.matrix);
+    const videoColorSpace = videoColorSpaceFromMatrix(frame.colorSpace.matrix);
+    const fullRange = frame.colorSpace.fullRange === true;
     frame.close();
-    return colorSpace;
+    return videoColorSpace ? { videoColorSpace, fullRange } : null;
   } catch {
     return null;
   }
 }
 
-async function waitForMetadata(video: HTMLVideoElement): Promise<void> {
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
-    return;
+async function readFontSource(source: FontSourceBytes): Promise<ArrayBuffer> {
+  if (typeof source !== "string") {
+    return new Uint8Array(source).slice().buffer;
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const cleanup = (): void => {
-      video.removeEventListener("loadedmetadata", handleLoaded);
-      video.removeEventListener("error", handleError);
-    };
-    const handleLoaded = (): void => {
-      cleanup();
-      resolve();
-    };
-    const handleError = (): void => {
-      cleanup();
-      reject(new Error("video metadata failed to load"));
-    };
+  const response = await fetch(source);
 
-    video.addEventListener("loadedmetadata", handleLoaded, { once: true });
-    video.addEventListener("error", handleError, { once: true });
-  });
+  if (!response.ok) {
+    throw new Error(`font failed to load: ${String(response.status)}`);
+  }
+
+  return response.arrayBuffer();
 }
 
 function firstPositive(...values: readonly (number | undefined)[]): number {
@@ -756,10 +1049,5 @@ function supportsVideoFrameScheduling(video: HTMLVideoElement): boolean {
 }
 
 function equalRenderSize(left: RenderSize, right: RenderSize): boolean {
-  return (
-    left.width === right.width &&
-    left.height === right.height &&
-    left.storageWidth === right.storageWidth &&
-    left.storageHeight === right.storageHeight
-  );
+  return left.width === right.width && left.height === right.height && left.storageWidth === right.storageWidth && left.storageHeight === right.storageHeight;
 }

@@ -7,30 +7,48 @@ root_dir="$(cd "$script_dir/../.." && pwd)"
 # shellcheck source=versions.sh
 source "$script_dir/versions.sh"
 
-build_dir="${SUBTILE_NATIVE_BUILD_DIR:-$root_dir/native/.build/wasm}"
+build_root="${SUBTILE_NATIVE_BUILD_DIR:-$root_dir/native/.build/wasm}"
 src_dir="${SUBTILE_EXTRACT_DIR:-$root_dir/native/.build/src}"
-prefix_dir="$build_dir/prefix"
 artifact_dir="$root_dir/native/artifacts"
-jobs="${MAKE_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4')}"
+jobs="${MAKE_JOBS:-8}"
 
 export EMCC_STRICT=0
-export PKG_CONFIG_PATH="$prefix_dir/lib/pkgconfig"
-export EM_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
-export CFLAGS="${CFLAGS:-} -Oz -fPIC -pthread"
-export CXXFLAGS="${CXXFLAGS:-} -Oz -fPIC -pthread"
-export LDFLAGS="${LDFLAGS:-} -Oz"
 
-mkdir -p "$build_dir" "$artifact_dir"
+EXPORTS='["_subtile_alloc","_subtile_free","_subtile_ass_image_layout","_subtile_ass_event_layout","_subtile_ass_style_layout","_subtile_ass_track_layout","_subtile_renderer_create","_subtile_renderer_destroy","_subtile_renderer_last_error","_subtile_renderer_set_log_level","_subtile_renderer_resize","_subtile_renderer_set_margins","_subtile_renderer_set_use_margins","_subtile_renderer_set_pixel_aspect","_subtile_renderer_set_font_scale","_subtile_renderer_set_line_spacing","_subtile_renderer_set_line_position","_subtile_renderer_set_shaping_level","_subtile_renderer_set_hinting","_subtile_renderer_set_memory_limits","_subtile_renderer_threads_supported","_subtile_renderer_set_thread_count","_subtile_renderer_reload_fonts","_subtile_renderer_set_default_font","_subtile_renderer_set_fallback_font","_subtile_renderer_add_font","_subtile_renderer_add_font_owned","_subtile_renderer_create_track","_subtile_renderer_load_track","_subtile_renderer_process_data","_subtile_renderer_process_codec_private","_subtile_renderer_process_chunk","_subtile_renderer_clear_track","_subtile_renderer_render_frame","_subtile_renderer_last_change","_subtile_renderer_last_image_count","_subtile_renderer_track_color_space","_subtile_renderer_track_ptr","_subtile_renderer_set_check_readorder","_subtile_renderer_step_sub","_subtile_renderer_event_count","_subtile_renderer_style_count","_subtile_renderer_alloc_event","_subtile_renderer_alloc_style","_subtile_renderer_event_ptr","_subtile_renderer_style_ptr","_subtile_renderer_set_event_string","_subtile_renderer_set_style_string","_subtile_renderer_remove_event","_subtile_renderer_remove_style","_subtile_renderer_remove_all_events","_subtile_renderer_style_override","_subtile_renderer_style_override_from_index","_subtile_renderer_disable_style_override","_subtile_renderer_has_frame_atlas","_subtile_renderer_pack_atlas","_subtile_renderer_atlas_reset","_subtile_renderer_composite_rgba_dirty","_subtile_renderer_prune_events","_subtile_renderer_configure_prune","_subtile_renderer_splice_events","_subtile_renderer_set_style_line","_subtile_renderer_reset_layout_state","_subtile_renderer_events_modified","_subtile_renderer_event_time_range","_subtile_renderer_missing_font_count","_subtile_renderer_get_missing_font","_subtile_renderer_clear_missing_fonts"]'
+RUNTIME_EXPORTS='["HEAP8","HEAPU8","HEAP16","HEAPU16","HEAP32","HEAPU32","HEAPF32","HEAPF64","wasmMemory"]'
+
+SIMD_FEATURES="-msimd128 -mnontrapping-fptoint -mbulk-memory -msign-ext -mmutable-globals -mtail-call -mextended-const -mreference-types"
+COMMON_OPT="-flto -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-math-errno"
+COLD_OPT="-Oz $COMMON_OPT"
+HOT_OPT="-O3 $COMMON_OPT -ffp-contract=fast -fno-trapping-math -fno-signed-zeros"
+HB_SIZE_FLAGS_COMMON="-DHB_NO_DRAW -DHB_NO_COLOR -DHB_NO_BITMAP -DHB_NO_MATH -DHB_NO_META -DHB_NO_STYLE -DHB_NO_SVG -DHB_NO_BUFFER_SERIALIZE -DHB_NO_BUFFER_MESSAGE -DHB_NO_BUFFER_VERIFY -DHB_NO_SETLOCALE -DHB_NO_GETENV -DHB_NO_ERRNO -DHB_NO_OPEN -DHB_NO_MMAP -DHB_NO_ATEXIT -DHB_NO_NAME -DHB_NO_FACE_COLLECT_UNICODES -DHB_NO_HINTING -DHB_NO_LAYOUT_FEATURE_PARAMS -DHB_NO_LAYOUT_RARELY_USED -DHB_NO_LAYOUT_UNUSED -DHB_NO_METRICS -DHB_NO_OT_FETCH -DHB_NO_OT_FONT_GLYPH_NAMES -DHB_NO_OT_NAME_LANGUAGE_AAT -DHB_NO_UCD_UNASSIGNED"
+
+mkdir -p "$build_root" "$artifact_dir"
 "$script_dir/fetch-sources.sh"
 
 write_meson_cross_file() {
-  cat >"$build_dir/emscripten-cross.ini" <<'EOF'
+  local target_file="$1"
+  local extra_flags="$2"
+  local c_args=""
+  local sep=""
+  for f in $extra_flags; do
+    c_args="${c_args}${sep}'${f}'"
+    sep=", "
+  done
+
+  cat >"$target_file" <<EOF
 [binaries]
 c = 'emcc'
 cpp = 'em++'
 ar = 'emar'
 strip = 'emstrip'
 pkgconfig = 'pkg-config'
+
+[built-in options]
+c_args = [${c_args}]
+cpp_args = [${c_args}]
+c_link_args = [${c_args}]
+cpp_link_args = [${c_args}]
 
 [host_machine]
 system = 'emscripten'
@@ -52,176 +70,365 @@ copy_source() {
   cp -R "$src_dir/$top_dir" "$target"
 }
 
+build_brotli() {
+  local work="$1"
+  local prefix="$2"
+  local flags="$3"
+  local target="$work/brotli"
+  copy_source brotli "$target"
+
+  CFLAGS="$flags" CXXFLAGS="$flags" emcmake cmake -S "$target" -B "$work/brotli-build" \
+    -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBROTLI_DISABLE_TESTS=ON
+  emmake cmake --build "$work/brotli-build" -j"$jobs" --target brotlicommon brotlidec
+  mkdir -p "$prefix/lib/pkgconfig" "$prefix/include"
+  cp -R "$target/c/include/brotli" "$prefix/include/"
+  for lib in brotlicommon brotlidec; do
+    if [[ -f "$work/brotli-build/lib${lib}.a" ]]; then
+      cp "$work/brotli-build/lib${lib}.a" "$prefix/lib/lib${lib}.a"
+    elif [[ -f "$work/brotli-build/lib${lib}-static.a" ]]; then
+      cp "$work/brotli-build/lib${lib}-static.a" "$prefix/lib/lib${lib}.a"
+    else
+      echo "missing built brotli library: $lib" >&2
+      exit 1
+    fi
+  done
+  cat >"$prefix/lib/pkgconfig/libbrotlicommon.pc" <<EOF
+prefix=$prefix
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: libbrotlicommon
+Version: ${SUBTILE_BROTLI_VERSION}
+Description: Brotli common dictionary library
+Libs: -L\${libdir} -lbrotlicommon
+Cflags: -I\${includedir}
+EOF
+  cat >"$prefix/lib/pkgconfig/libbrotlidec.pc" <<EOF
+prefix=$prefix
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: libbrotlidec
+Version: ${SUBTILE_BROTLI_VERSION}
+Description: Brotli decoder library
+Requires.private: libbrotlicommon
+Libs: -L\${libdir} -lbrotlidec -lbrotlicommon
+Cflags: -I\${includedir}
+EOF
+}
+
 build_freetype() {
-  local with_harfbuzz="$1"
-  local target="$build_dir/freetype-$with_harfbuzz"
+  local work="$1"
+  local prefix="$2"
+  local flags="$3"
+  local with_harfbuzz="$4"
+  local target="$work/freetype-$with_harfbuzz"
   copy_source freetype "$target"
 
+  # Trim legacy/unused bitmap, SVG, and SDF FreeType modules to shrink Wasm size.
+  sed -i -E \
+    -e 's/^(FONT_MODULES \+= (cid|hvf|pfr|type42|winfonts|pcf|bdf))$/# \1/' \
+    -e 's/^(RASTER_MODULES \+= (svg|sdf))$/# \1/' \
+    -e 's/^(AUX_MODULES \+= (cache|lzw|bzip2))$/# \1/' \
+    -e 's/^(BASE_EXTENSIONS \+= (ftbdf|ftcid|ftgxval|ftotval|ftpfr|ftwinfnt)\.c)$/# \1/' \
+    "$target/modules.cfg"
+
+  local ft_prefix="$prefix"
+  if [[ "$with_harfbuzz" == "no" ]]; then
+    ft_prefix="$work/freetype-hb-prefix"
+    rm -rf "$ft_prefix"
+  fi
+
   pushd "$target" >/dev/null
-  emconfigure ./configure \
-    --host=wasm32-unknown-emscripten \
-    --prefix="$prefix_dir" \
-    --enable-static \
-    --disable-shared \
-    --with-zlib=no \
-    --with-bzip2=no \
-    --with-png=no \
-    --with-harfbuzz="$with_harfbuzz"
+  # Disable AX_PTHREAD -pthread probing via Autoconf env/cache flags (no source patch).
+  local -a ft_pthread_env=(
+    "ac_cv_prog_ax_pthread_config=no"
+    "ax_cv_PTHREAD_CLANG=yes"
+    "ax_cv_PTHREAD_CLANG_NO_WARN_FLAG=unknown"
+    "ax_cv_PTHREAD_JOINABLE_ATTR=unknown"
+    "ax_cv_PTHREAD_PRIO_INHERIT=no"
+    "ax_cv_PTHREAD_SPECIAL_FLAGS=no"
+    "PTHREAD_CFLAGS=-Wno-unused-command-line-argument"
+    "PTHREAD_LIBS="
+  )
+  if [[ "$with_harfbuzz" == "yes" ]]; then
+    env "${ft_pthread_env[@]}" \
+    PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+    EM_PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+    CFLAGS="$flags -I$prefix/include/harfbuzz" \
+    CXXFLAGS="$flags -I$prefix/include/harfbuzz" \
+    LDFLAGS="$flags -L$prefix/lib" \
+    BROTLI_CFLAGS="-I$prefix/include" \
+    BROTLI_LIBS="-L$prefix/lib -lbrotlidec -lbrotlicommon" \
+    HARFBUZZ_CFLAGS="-I$prefix/include/harfbuzz" \
+    HARFBUZZ_LIBS="-L$prefix/lib -lharfbuzz -L$work/freetype-hb-prefix/lib -lfreetype" \
+    emconfigure ./configure \
+      --host=wasm32-unknown-emscripten \
+      --prefix="$ft_prefix" \
+      --enable-static \
+      --disable-shared \
+      --with-brotli=yes \
+      --with-zlib=no \
+      --with-bzip2=no \
+      --with-png=no \
+      --with-harfbuzz=yes
+  else
+    env "${ft_pthread_env[@]}" \
+    PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+    EM_PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+    CFLAGS="$flags" \
+    CXXFLAGS="$flags" \
+    LDFLAGS="$flags -L$prefix/lib" \
+    BROTLI_CFLAGS="-I$prefix/include" \
+    BROTLI_LIBS="-L$prefix/lib -lbrotlidec -lbrotlicommon" \
+    emconfigure ./configure \
+      --host=wasm32-unknown-emscripten \
+      --prefix="$ft_prefix" \
+      --enable-static \
+      --disable-shared \
+      --with-brotli=yes \
+      --with-zlib=no \
+      --with-bzip2=no \
+      --with-png=no \
+      --with-harfbuzz=no
+  fi
   emmake make -j"$jobs"
   emmake make install
   popd >/dev/null
 }
 
 build_fribidi() {
-  meson setup "$build_dir/fribidi-build" "$src_dir/$(source_directory fribidi)" \
-    --cross-file "$build_dir/emscripten-cross.ini" \
-    --prefix "$prefix_dir" \
+  local work="$1"
+  local prefix="$2"
+  local cross_file="$3"
+  rm -rf "$work/fribidi-build"
+  meson setup "$work/fribidi-build" "$src_dir/$(source_directory fribidi)" \
+    --cross-file "$cross_file" \
+    --prefix "$prefix" \
     --libdir lib \
-    --buildtype minsize \
+    --buildtype release \
     --default-library static \
     -Ddocs=false \
     -Dbin=false \
     -Dtests=false
-  meson compile -C "$build_dir/fribidi-build" -j "$jobs"
-  meson install -C "$build_dir/fribidi-build"
+  meson compile -C "$work/fribidi-build" -j "$jobs"
+  meson install -C "$work/fribidi-build"
 }
 
 build_harfbuzz() {
-  local target="$build_dir/harfbuzz"
+  local work="$1"
+  local prefix="$2"
+  local flags="$3"
+  local use_mt="${4:-no}"
+  local ft_hb_prefix="$work/freetype-hb-prefix"
+  local target="$work/harfbuzz"
+  local hb_mt_flag="-DHB_NO_MT"
+  if [[ "$use_mt" == "yes" ]]; then
+    hb_mt_flag="-DHAVE_PTHREAD"
+  fi
   copy_source harfbuzz "$target"
 
-  meson setup "$build_dir/harfbuzz-build" "$target" \
-    --cross-file "$build_dir/emscripten-cross.ini" \
-    --prefix "$prefix_dir" \
-    --libdir lib \
-    --buildtype minsize \
-    --default-library static \
-    -Dglib=disabled \
-    -Dgobject=disabled \
-    -Dcairo=disabled \
-    -Dchafa=disabled \
-    -Dicu=disabled \
-    -Dgraphite2=disabled \
-    -Dfreetype=enabled \
-    -Dtests=disabled \
-    -Ddocs=disabled \
-    -Ddoc_tests=false \
-    -Dutilities=disabled \
-    -Dbenchmark=disabled \
-    -Dintrospection=disabled \
-    -Dwith_libstdcxx=false
-  meson compile -C "$build_dir/harfbuzz-build" -j "$jobs"
-  meson install -C "$build_dir/harfbuzz-build"
+  rm -rf "$work/harfbuzz-build"
+  EM_PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$ft_hb_prefix/lib/pkgconfig" \
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$ft_hb_prefix/lib/pkgconfig" \
+  CFLAGS="$HB_SIZE_FLAGS_COMMON $hb_mt_flag $flags" \
+  CXXFLAGS="$HB_SIZE_FLAGS_COMMON $hb_mt_flag $flags" \
+  emcmake cmake -S "$target" -B "$work/harfbuzz-build" \
+    -DCMAKE_INSTALL_PREFIX="$prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DFREETYPE_INCLUDE_DIRS="$ft_hb_prefix/include/freetype2" \
+    -DFREETYPE_LIBRARY="$ft_hb_prefix/lib/libfreetype.a" \
+    -DHB_HAVE_FREETYPE=ON \
+    -DHB_BUILD_UTILS=OFF \
+    -DHB_BUILD_SUBSET=OFF \
+    -DHB_BUILD_RASTER=OFF \
+    -DHB_BUILD_VECTOR=OFF \
+    -DHB_BUILD_GPU=OFF
+  emmake cmake --build "$work/harfbuzz-build" -j"$jobs"
+  emmake cmake --install "$work/harfbuzz-build"
 }
 
 build_libass() {
-  local target="$build_dir/libass"
+  local work="$1"
+  local prefix="$2"
+  local flags="$3"
+  local out_lib="$4"
+  local suffix="$5"
+  local target="$work/libass-$suffix"
   copy_source libass "$target"
+  (cd "$target" && git apply "$root_dir/native/patches/libass-0.17.5-subtile.patch")
 
   pushd "$target" >/dev/null
   if [[ ! -x ./configure ]]; then
     ./autogen.sh
   fi
 
-  # autoconf's unprototyped probes trip wasm function signature checks
-  env \
-    ac_cv_search_libiconv_open=no \
-    ac_cv_search_iconv_open='none required' \
-    ac_cv_search_lrint='none required' \
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+  EM_PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+  CFLAGS="$flags" \
+  CXXFLAGS="$flags" \
+  LDFLAGS="$flags -L$prefix/lib" \
+  ac_cv_search_libiconv_open=no \
+  ac_cv_search_iconv_open='none required' \
+  ac_cv_search_lrint='none required' \
   emconfigure ./configure \
     --host=wasm32-unknown-emscripten \
-    --prefix="$prefix_dir" \
+    --prefix="$prefix" \
     --enable-static \
     --disable-shared \
+    --enable-large-tiles \
     --disable-fontconfig \
     --disable-libunibreak \
     --disable-require-system-font-provider \
-    --disable-asm \
-    --enable-pthreads
-  # keep generated autotools files newer than their inputs
+    --disable-asm
   touch aclocal.m4 configure Makefile.in
-  env \
-    ac_cv_search_libiconv_open=no \
-    ac_cv_search_iconv_open='none required' \
-    ac_cv_search_lrint='none required' \
-    emmake make -j"$jobs"
-  emmake make install
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+  EM_PKG_CONFIG_PATH="$prefix/lib/pkgconfig" \
+  ac_cv_search_libiconv_open=no \
+  ac_cv_search_iconv_open='none required' \
+  ac_cv_search_lrint='none required' \
+  emmake make -j"$jobs" libass/libass.la
+  cp libass/.libs/libass.a "$out_lib"
+  emmake make -j"$jobs" install
   popd >/dev/null
 }
 
-link_bridge() {
-  local bridge_obj exports runtime_exports loader_path wasm_path
-  bridge_obj="$build_dir/bridge.o"
-  loader_path="$artifact_dir/subtile-libass.js"
-  wasm_path="$artifact_dir/subtile-libass.wasm"
-  exports='["_subtile_alloc","_subtile_free","_subtile_ass_image_layout","_subtile_ass_event_layout","_subtile_ass_style_layout","_subtile_ass_track_layout","_subtile_renderer_create","_subtile_renderer_destroy","_subtile_renderer_last_error","_subtile_renderer_set_log_level","_subtile_renderer_resize","_subtile_renderer_set_margins","_subtile_renderer_set_use_margins","_subtile_renderer_set_pixel_aspect","_subtile_renderer_set_font_scale","_subtile_renderer_set_line_spacing","_subtile_renderer_set_line_position","_subtile_renderer_set_shaping_level","_subtile_renderer_set_hinting","_subtile_renderer_set_memory_limits","_subtile_renderer_threads_supported","_subtile_renderer_set_thread_count","_subtile_renderer_reload_fonts","_subtile_renderer_set_default_font","_subtile_renderer_set_fallback_font","_subtile_renderer_add_font","_subtile_renderer_create_track","_subtile_renderer_load_track","_subtile_renderer_process_data","_subtile_renderer_process_codec_private","_subtile_renderer_process_chunk","_subtile_renderer_clear_track","_subtile_renderer_render_frame","_subtile_renderer_last_change","_subtile_renderer_last_image_count","_subtile_renderer_track_color_space","_subtile_renderer_track_ptr","_subtile_renderer_set_check_readorder","_subtile_renderer_step_sub","_subtile_renderer_event_count","_subtile_renderer_style_count","_subtile_renderer_alloc_event","_subtile_renderer_alloc_style","_subtile_renderer_event_ptr","_subtile_renderer_style_ptr","_subtile_renderer_set_event_string","_subtile_renderer_set_style_string","_subtile_renderer_remove_event","_subtile_renderer_remove_style","_subtile_renderer_remove_all_events","_subtile_renderer_style_override","_subtile_renderer_style_override_from_index","_subtile_renderer_disable_style_override"]'
-  runtime_exports='["HEAP8","HEAPU8","HEAP16","HEAPU16","HEAP32","HEAPU32","HEAPF64","wasmMemory"]'
+link_variant() {
+  local name="$1"
+  local work="$2"
+  local prefix="$3"
+  local libass_a="$4"
+  local flags="$5"
+  local extra_link="$6"
+  local bridge_obj="$work/bridge-$name.o"
+  local atlas_obj="$work/subtile-atlas-$name.o"
+  local loader_path="$artifact_dir/$name.js"
+  local wasm_path="$artifact_dir/$name.wasm"
 
-  emcc -pthread -Oz -flto -c \
+  # shellcheck disable=SC2086
+  emcc $flags -DSUBTILE_USE_ASS_SET_THREADS=1 -DLIBASS_HAS_ADD_FONT_REF=1 -DSUBTILE_HAS_EVENT_CACHE=1 -c \
     "$root_dir/native/bridge/bridge.c" \
     -I"$root_dir/native/bridge" \
-    -I"$prefix_dir/include" \
+    -I"$prefix/include" \
     -o "$bridge_obj"
 
-  em++ -pthread -Oz -flto \
+  # shellcheck disable=SC2086
+  emcc $flags -c \
+    "$root_dir/native/bridge/subtile_atlas.c" \
+    -I"$root_dir/native/bridge" \
+    -I"$prefix/include" \
+    -o "$atlas_obj"
+
+  # shellcheck disable=SC2086
+  em++ $flags \
     "$bridge_obj" \
-    -L"$prefix_dir/lib" \
-    -lass -lfreetype -lharfbuzz -lfribidi -lm \
+    "$atlas_obj" \
+    "$libass_a" \
+    -L"$prefix/lib" \
+    -lfreetype -lharfbuzz -lfribidi -lbrotlidec -lbrotlicommon -lm \
     -o "$loader_path" \
     -sMODULARIZE=1 \
     -sEXPORT_ES6=1 \
-    -sINCOMING_MODULE_JS_API='["locateFile","mainScriptUrlOrBlob","wasmBinary","print","printErr"]' \
-    -sENVIRONMENT=worker \
-    -sPTHREAD_POOL_SIZE='!navigator.userAgent.toLowerCase().includes("firefox") && self.crossOriginIsolated ? Math.min(Math.max(1, (navigator.hardwareConcurrency || 2) - 2), 8) : 0' \
-    -sALLOW_MEMORY_GROWTH=1 \
-    -sMAXIMUM_MEMORY=2147483648 \
-    -sINITIAL_MEMORY=67108864 \
-    -sSTACK_SIZE=1048576 \
+    -sINCOMING_MODULE_JS_API='["locateFile","mainScriptUrlOrBlob","wasmBinary","print","printErr","noExitRuntime"]' \
     -sNO_FILESYSTEM=1 \
     -sASSERTIONS=0 \
-    -sMALLOC=emmalloc \
-    -sWASM_BIGINT=1 \
-    -sEXPORTED_FUNCTIONS="$exports" \
-    -sEXPORTED_RUNTIME_METHODS="$runtime_exports"
+    -sSTACK_OVERFLOW_CHECK=0 \
+    -sEXIT_RUNTIME=0 \
+    -sALLOW_MEMORY_GROWTH=1 \
+    -sMEMORY_GROWTH_GEOMETRIC_STEP=0.50 \
+    -sMEMORY_GROWTH_GEOMETRIC_CAP=67108864 \
+    -sEXPORTED_FUNCTIONS="$EXPORTS" \
+    -sEXPORTED_RUNTIME_METHODS="$RUNTIME_EXPORTS" \
+    $extra_link
 
   node "$script_dir/patch-emgl-high-memory.mjs" "$loader_path"
+  ls -lh "$loader_path" "$wasm_path"
+}
 
-  if command -v llvm-nm >/dev/null 2>&1; then
-    llvm-nm --defined-only "$wasm_path" >"$artifact_dir/subtile-libass.symbols.txt" || true
+build_family() {
+  local family="$1"
+  local cold_flags="$2"
+  local hot_flags="$3"
+  local build_mt="$4"
+  local work="$build_root/$family"
+  local prefix="$work/prefix"
+  rm -rf "$work"
+  mkdir -p "$prefix"
+
+  printf '\n=== building native family: %s ===\n' "$family"
+  write_meson_cross_file "$work/emscripten-cross.ini" "$cold_flags"
+  build_brotli "$work" "$prefix" "$cold_flags"
+  build_freetype "$work" "$prefix" "$hot_flags" no
+  build_harfbuzz "$work" "$prefix" "$cold_flags" no
+  build_freetype "$work" "$prefix" "$hot_flags" yes
+  build_fribidi "$work" "$prefix" "$work/emscripten-cross.ini"
+  build_libass "$work" "$prefix" "$hot_flags" "$prefix/lib/libass-st.a" st
+
+  if [[ "$build_mt" == "yes" ]]; then
+    local mt_work="$work/mt"
+    local mt_prefix="$mt_work/prefix"
+    mkdir -p "$mt_prefix"
+    write_meson_cross_file "$mt_work/emscripten-cross.ini" "$cold_flags -pthread"
+    build_brotli "$mt_work" "$mt_prefix" "$cold_flags -pthread"
+    build_freetype "$mt_work" "$mt_prefix" "$hot_flags -pthread" no
+    build_harfbuzz "$mt_work" "$mt_prefix" "$cold_flags -pthread" yes
+    build_freetype "$mt_work" "$mt_prefix" "$hot_flags -pthread" yes
+    build_fribidi "$mt_work" "$mt_prefix" "$mt_work/emscripten-cross.ini"
+    build_libass "$mt_work" "$mt_prefix" "$hot_flags -pthread" "$mt_prefix/lib/libass-mt.a" mt
+    link_variant "subtile-libass-simd-mt" "$mt_work" "$mt_prefix" "$mt_prefix/lib/libass-mt.a" "$hot_flags -pthread" \
+      "-sENVIRONMENT=worker -sMALLOC=mimalloc -sINITIAL_MEMORY=33554432 -sMAXIMUM_MEMORY=2147483648 -sSTACK_SIZE=1048576 -sPTHREAD_POOL_SIZE=Module.pthreadPoolSize||0 -sPTHREAD_POOL_SIZE_STRICT=0"
+    link_variant "subtile-libass-simd-st" "$work" "$prefix" "$prefix/lib/libass-st.a" "$hot_flags" \
+      "-sENVIRONMENT=worker,web -sMALLOC=dlmalloc -sINITIAL_MEMORY=16777216 -sMAXIMUM_MEMORY=1073741824 -sSTACK_SIZE=524288"
+  else
+    link_variant "subtile-libass-baseline-st" "$work" "$prefix" "$prefix/lib/libass-st.a" "$hot_flags" \
+      "-sENVIRONMENT=worker,web -sMALLOC=dlmalloc -sINITIAL_MEMORY=16777216 -sMAXIMUM_MEMORY=536870912 -sSTACK_SIZE=524288"
   fi
 }
 
-write_metadata() {
-  local emcc_version
-  emcc_version="$(emcc --version | head -1 | sed 's/"/\\"/g')"
-  cat >"$artifact_dir/build-metadata.json" <<EOF
+build_family "simd" "$COLD_OPT $SIMD_FEATURES" "$HOT_OPT $SIMD_FEATURES" "yes"
+build_family "baseline" "$COLD_OPT" "$HOT_OPT" "no"
+
+# Sync the default artifact path with the simd-mt build.
+cp -f "$artifact_dir/subtile-libass-simd-mt.js" "$artifact_dir/subtile-libass.js"
+cp -f "$artifact_dir/subtile-libass-simd-mt.wasm" "$artifact_dir/subtile-libass.wasm"
+
+if command -v llvm-nm >/dev/null 2>&1; then
+  llvm-nm --defined-only "$artifact_dir/subtile-libass-simd-mt.wasm" >"$artifact_dir/subtile-libass.symbols.txt" || true
+fi
+
+emcc_version="$(emcc --version | head -1 | sed 's/"/\\"/g')"
+cat >"$artifact_dir/build-metadata.json" <<EOF
 {
   "emscripten": "${SUBTILE_EMSCRIPTEN_VERSION}",
   "emcc": "$emcc_version",
+  "brotli": "${SUBTILE_BROTLI_VERSION}",
   "freetype": "${SUBTILE_FREETYPE_VERSION}",
   "fribidi": "${SUBTILE_FRIBIDI_VERSION}",
   "harfbuzz": "${SUBTILE_HARFBUZZ_VERSION}",
   "libass": "${SUBTILE_LIBASS_VERSION}",
+  "libassSource": "upstream-0.17.5+subtile-patch",
+  "variants": [
+    "subtile-libass-simd-mt",
+    "subtile-libass-simd-st",
+    "subtile-libass-baseline-st"
+  ],
   "flags": {
-    "strict": false,
-    "pthreads": true,
-    "allowMemoryGrowth": true,
-    "maximumMemory": "2GB",
-    "noFilesystem": true
+    "opt": "-O3 + fp-contract (libass/freetype/bridge/atlas), -Oz + HB_NO_* (deps), -flto",
+    "subtileAtlas": true,
+    "subtileMtPool": "sharded-worker-renderers",
+    "subtileEventCache": true,
+    "largeTiles": true,
+    "brotli": true,
+    "fontconfig": false,
+    "noFilesystem": true,
+    "hbNoMt": "st-only",
+    "malloc": "mimalloc (simd-mt), dlmalloc (st)"
   }
 }
 EOF
-}
 
-rm -rf "$build_dir/fribidi-build" "$build_dir/harfbuzz-build" "$prefix_dir"
-mkdir -p "$prefix_dir"
-write_meson_cross_file
-build_freetype no
-build_harfbuzz
-build_freetype yes
-build_fribidi
-build_libass
-link_bridge
-write_metadata
-
-printf 'native artifacts ready in %s\n' "$artifact_dir"
+printf '\nnative artifacts ready in %s\n' "$artifact_dir"
+ls -lh "$artifact_dir"/*.wasm "$artifact_dir"/*.js

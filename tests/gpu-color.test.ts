@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   assColorToPremultipliedSource,
   colorMatrixFor,
+  colorTransformFor,
   compositeAssImagePixel,
   copyStrideRows,
+  identityColorOffset,
   premultipliedToStraight,
   shouldUseDirectHeapUpload,
   straightToPremultiplied,
@@ -36,10 +38,28 @@ describe("ASS color-space conversion", () => {
     expect(colorMatrixFor("BT709", "RGB")).toBe(colorMatrixFor());
   });
 
-  it("maps libass YCbCr matrix constants used by ASS tracks", () => {
+  it("maps libass YCbCr matrix constants including full-range variants", () => {
+    expect(subtitleColorSpaceFromLibass(3)).toBe("BT601");
+    expect(subtitleColorSpaceFromLibass(4)).toBe("BT601_PC");
     expect(subtitleColorSpaceFromLibass(5)).toBe("BT709");
-    expect(subtitleColorSpaceFromLibass(8)).toBe("SMPTE240M");
-    expect(subtitleColorSpaceFromLibass(10)).toBe("FCC");
+    expect(subtitleColorSpaceFromLibass(6)).toBe("BT709_PC");
+    expect(subtitleColorSpaceFromLibass(7)).toBe("SMPTE240M");
+    expect(subtitleColorSpaceFromLibass(8)).toBe("SMPTE240M_PC");
+    expect(subtitleColorSpaceFromLibass(9)).toBe("FCC");
+    expect(subtitleColorSpaceFromLibass(10)).toBe("FCC_PC");
+  });
+
+  it("applies limited and full-range offsets for TV/PC conversions", () => {
+    const tvToPc = colorTransformFor("BT601", "BT709", true);
+    expect(tvToPc.matrix[0]).toBeCloseTo(0.948465);
+    expect(tvToPc.offset[0]).toBeCloseTo(0.062745);
+
+    const pcToTv = colorTransformFor("BT709_PC", "BT709", false);
+    expect(pcToTv.matrix[0]).toBeCloseTo(1.143918);
+    expect(pcToTv.offset[0]).toBeCloseTo(-0.073059);
+
+    const tvToTv = colorTransformFor("BT601", "BT709", false);
+    expect(tvToTv.offset).toStrictEqual(identityColorOffset);
   });
 });
 

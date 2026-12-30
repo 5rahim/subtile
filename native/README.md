@@ -1,29 +1,44 @@
-# Native Layout
+# Native build
 
-Native code owns the libass WebAssembly artifact and its stable numeric ABI.
+The `native/` directory compiles libass and its C bridge to WebAssembly.
 
-Expected directories:
+## Directories
 
-- `bridge` for C bridge source and exported headers.
-- `build` for Dockerized Emscripten build scripts.
-- `sources` for verified native release archives.
-- `patches` for source or generated glue patches.
-- `artifacts` for versioned Wasm, JavaScript loader, symbols, and metadata output.
+- `bridge`: C bridge (`bridge.h`, `bridge.c`) and C atlas packer (`subtile_atlas.h`, `subtile_atlas.c`).
+- `build`: Dockerized Emscripten build pipeline (`versions.sh`, `fetch-sources.sh`, `build-wasm.sh`, `docker-build.sh`).
+- `patches`: libass source patches and Emscripten loader post-processing.
+- `sources`: verified upstream source tarballs (populated at build time).
+- `artifacts`: compiled WebAssembly modules, JavaScript loaders, symbols, and build metadata (populated at build time).
 
-The native pipeline links FreeType, FriBidi, HarfBuzz, and libass statically into a pthread-enabled Emscripten artifact. System font providers stay disabled; fonts enter through in-memory libass APIs. The final link uses `EMCC_STRICT=0` because Emscripten 3.1.74 rejects pthread links under `STRICT=1`.
+## Artifacts
 
-The bridge exports the native actions needed without using embind: renderer lifecycle, track load/free/stream processing, forced or change-aware frame rendering, image count/change state, track color-space reporting, memory fonts, default font reloads, cache limits, margins, event/style allocation and mutation, style overrides, and direct struct layout introspection for zero-copy TypeScript traversal.
+The build links libass, FreeType, HarfBuzz, FriBidi, and Brotli statically with Emscripten (version pinned in `native/build/versions.sh`). System font providers are disabled, and fonts are passed in memory through the bridge.
 
-Run the full build in a clean Emscripten container:
+The build emits the following WebAssembly variants under `native/artifacts/`:
+
+- `subtile-libass-simd-mt`: SIMD128 with Emscripten pthreads and `mimalloc` (also copied to `subtile-libass.{js,wasm}`).
+- `subtile-libass-simd-st`: single-threaded SIMD128 with `dlmalloc`.
+- `subtile-libass-baseline-st`: single-threaded WebAssembly without SIMD with `dlmalloc`.
+
+The bridge exports numeric C functions without Embind for renderer lifecycle, track loading and streaming, frame rendering, skyline atlas packing, dirty rectangle RGBA compositing, font management, event and style edits, style overrides, and struct layout inspection.
+
+## Commands
+
+Run the full build in Docker:
 
 ```sh
 npm run native:docker
 ```
 
-For local Emscripten environments:
+Smoke-test the compiled artifacts:
+
+```sh
+npm run native:smoke
+```
+
+For a local Emscripten toolchain outside Docker:
 
 ```sh
 npm run native:fetch
 npm run native:build
 ```
-

@@ -352,6 +352,20 @@ describe("native renderer host", () => {
     expect(module.calls.map(({ name }) => name)).toEqual(["setEventString", "setStyleString", "styleOverride"]);
   });
 
+  it("accepts empty event names, effects and text", () => {
+    const module = new FakeSubtileModule();
+    const host = createHost(module);
+    module.calls.length = 0;
+
+    host.setEvent(0, { name: "", effect: "", text: "" });
+
+    expect(module.calls.map(({ name }) => name)).toEqual([
+      "setEventString",
+      "setEventString",
+      "setEventString",
+    ]);
+  });
+
   it("writes dynamic event and style fields into wasm structs", () => {
     const module = new FakeSubtileModule();
     const host = createHost(module);
@@ -405,6 +419,19 @@ describe("native renderer host", () => {
       "setStyleString",
       "setStyleString",
     ]);
+  });
+
+  it("rounds fractional event times to milliseconds", () => {
+    const module = new FakeSubtileModule();
+    const host = createHost(module);
+    const view = new DataView(module.wasmMemory.buffer);
+
+    host.setEvent(0, { startMs: 1.1 * 1000, durationMs: 2033.4999 });
+
+    const pointer = host.eventPointer(0);
+    expect(view.getBigInt64(pointer + host.layouts.event.start, true)).toBe(1100n);
+    expect(view.getBigInt64(pointer + host.layouts.event.duration, true)).toBe(2033n);
+    expect(() => host.setEvent(0, { startMs: Number.NaN })).toThrow(TypeError);
   });
 
   it("wraps renderer options used for resize, margins, shaping, and font reloads", () => {

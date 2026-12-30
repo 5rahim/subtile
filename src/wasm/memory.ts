@@ -12,6 +12,13 @@ export class WasmHeap {
   readonly #module: SubtileWasmModule;
   readonly #allocations = new Set<number>();
   readonly #encoder = new TextEncoder();
+  readonly #decoder = new TextDecoder();
+  #cachedBuffer: ArrayBufferLike | undefined;
+  #cachedU8: Uint8Array | undefined;
+  #cachedI32: Int32Array | undefined;
+  #cachedU32: Uint32Array | undefined;
+  #cachedF32: Float32Array | undefined;
+  #cachedDataView: DataView | undefined;
 
   constructor(module: SubtileWasmModule) {
     this.#module = module;
@@ -33,22 +40,64 @@ export class WasmHeap {
     return heap.buffer;
   }
 
-  get u8(): Uint8Array {
-    const heap = this.#module.HEAPU8;
+  #syncViews(): ArrayBufferLike {
+    const buf = this.buffer;
 
-    if (heap?.buffer === this.buffer) {
-      return heap;
+    if (buf !== this.#cachedBuffer) {
+      this.#cachedBuffer = buf;
+      const moduleHeap = this.#module.HEAPU8;
+      this.#cachedU8 = moduleHeap?.buffer === buf ? moduleHeap : new Uint8Array(buf);
+      this.#cachedI32 = undefined;
+      this.#cachedU32 = undefined;
+      this.#cachedF32 = undefined;
+      this.#cachedDataView = undefined;
     }
 
-    return new Uint8Array(this.buffer);
+    return buf;
+  }
+
+  get u8(): Uint8Array {
+    const buf = this.#syncViews();
+    if (!this.#cachedU8) {
+      this.#cachedU8 = new Uint8Array(buf);
+    }
+    return this.#cachedU8;
+  }
+
+  get i32(): Int32Array {
+    const buf = this.#syncViews();
+    this.#cachedI32 ??= new Int32Array(buf);
+    return this.#cachedI32;
+  }
+
+  get u32(): Uint32Array {
+    const buf = this.#syncViews();
+    this.#cachedU32 ??= new Uint32Array(buf);
+    return this.#cachedU32;
+  }
+
+  get f32(): Float32Array {
+    const buf = this.#syncViews();
+    this.#cachedF32 ??= new Float32Array(buf);
+    return this.#cachedF32;
   }
 
   freshU8(): Uint8Array {
-    return new Uint8Array(this.buffer);
+    const buf = this.buffer;
+    this.#cachedBuffer = buf;
+    const view = new Uint8Array(buf);
+    this.#cachedU8 = view;
+    this.#cachedI32 = undefined;
+    this.#cachedU32 = undefined;
+    this.#cachedF32 = undefined;
+    this.#cachedDataView = undefined;
+    return view;
   }
 
   get dataView(): DataView {
-    return new DataView(this.buffer);
+    const buf = this.#syncViews();
+    this.#cachedDataView ??= new DataView(buf);
+    return this.#cachedDataView;
   }
 
   malloc(size: number): WasmAllocation {
@@ -85,7 +134,15 @@ export class WasmHeap {
   }
 
   writeUtf8(value: string): WasmAllocation {
-    return this.writeBytes(this.#encoder.encode(value));
+    const bytes = this.#encoder.encode(value);
+
+    if (bytes.byteLength > 0) {
+      return this.writeBytes(bytes);
+    }
+
+    // empty names, effects and texts are normal in ASS, and the native side needs a real pointer
+    const { ptr } = this.malloc(1);
+    return { ptr, size: 0 };
   }
 
   withBytes<T>(source: BinarySource, callback: (allocation: WasmAllocation) => T): T {
@@ -111,7 +168,6 @@ export class WasmHeap {
   readCString(ptr: number, maxBytes = 1 << 20): string {
     this.assertPointer(ptr);
     const heap = this.u8;
-    const decoder = new TextDecoder();
     let end = ptr;
     const limit = Math.min(heap.byteLength, ptr + maxBytes);
 
@@ -123,7 +179,9 @@ export class WasmHeap {
       throw new SubtileMemoryError(`unterminated c string at ${String(ptr)}`);
     }
 
-    return decoder.decode(heap.subarray(ptr, end));
+    const slice = heap.subarray(ptr, end);
+    const isShared = typeof SharedArrayBuffer === "function" && slice.buffer instanceof SharedArrayBuffer;
+    return this.#decoder.decode(isShared ? slice.slice() : slice);
   }
 
   assertPointer(ptr: number): void {
