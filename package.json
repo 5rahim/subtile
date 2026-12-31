@@ -1,6 +1,6 @@
 {
   "name": "subtile",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "High-performance ASS/SSA subtitle renderer for web video.",
   "license": "MPL-2.0",
   "type": "module",
