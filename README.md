@@ -7,7 +7,7 @@ Subtile renders ASS and SSA subtitles for web video using libass compiled to Web
 Install the package and create a `SubtileVideoRenderer` attached to a `<video>` element and a `<canvas>` overlay.
 
 ```ts
-import { FontRegistry, SubtileVideoRenderer } from "subtile";
+import { FontRegistry, SubtileVideoRenderer } from "@caye/subtile";
 
 const video = document.querySelector("video")!;
 const canvas = document.querySelector("canvas[data-subtitles]")!;
@@ -35,7 +35,7 @@ await renderer.loadTrackText(ass, fonts);
 
 ## Serving worker and WebAssembly files
 
-Subtile loads its worker script and WebAssembly files at runtime over HTTP. Copy `dist/subtile-worker.js` (exported as `subtile/worker`) and all `subtile-libass*.js` and `subtile-libass*.wasm` files from `native/artifacts/` (exported as `subtile/wasm/*`) into the same public directory, then pass their URLs as `workerUrl` and `wasmModuleUrl`.
+Subtile loads its worker script and WebAssembly files at runtime over HTTP. Copy `dist/subtile-worker.js` (exported as `@caye/subtile/worker`) and all `subtile-libass*.js` and `subtile-libass*.wasm` files from `native/artifacts/` (exported as `@caye/subtile/wasm/*`) into the same public directory, then pass their URLs as `workerUrl` and `wasmModuleUrl`.
 
 Keeping all WebAssembly files in the same directory lets Subtile pick the right build for each browser automatically.
 

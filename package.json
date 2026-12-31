@@ -1,10 +1,30 @@
 {
-  "name": "subtile",
+  "name": "@caye/subtile",
   "version": "0.2.2",
   "description": "High-performance ASS/SSA subtitle renderer for web video.",
   "license": "MPL-2.0",
   "type": "module",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/5rahim/subtile.git"
+  },
+  "homepage": "https://github.com/5rahim/subtile#readme",
+  "bugs": {
+    "url": "https://github.com/5rahim/subtile/issues"
+  },
+  "keywords": [
+    "ass",
+    "ssa",
+    "subtitles",
+    "libass",
+    "wasm",
+    "webassembly",
+    "webgl",
+    "video"
+  ],
   "packageManager": "npm@11.12.1",
   "engines": {
     "node": ">=22.11.0",
@@ -44,7 +64,8 @@
   ],
   "scripts": {
     "build": "npm run typecheck && rspack build --config rspack.lib.config.mjs && tsc -p tsconfig.build.json",
-    "pack:release": "npm run typecheck && npm run lint && npm test && npm run build && npm run native:smoke && rm -rf release && mkdir -p release && npm pack --pack-destination release && tar -xzf release/subtile-*.tgz -C release --exclude package/README.md && npm pack ./release/package --pack-destination release",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build && npm run native:smoke",
+    "pack:release": "npm run typecheck && npm run lint && npm test && npm run build && npm run native:smoke && rm -rf release && mkdir -p release && npm pack --pack-destination release && tar -xzf release/caye-subtile-*.tgz -C release --exclude package/README.md && npm pack ./release/package --pack-destination release",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src tests",
     "format": "prettier --write .",
