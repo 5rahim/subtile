@@ -144,4 +144,10 @@ describe("shouldUsePackedAtlas", () => {
     const large = makeHeap([[2000, 1000], [1500, 1000]]);
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl2", "direct")).toBe(false);
   });
+
+  it("bypasses packed atlas for WebGL2 copy frames over 8 MiB", () => {
+    const large = makeHeap([[3000, 2000], [2000, 1500]]);
+    expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl2", "copy")).toBe(false);
+    expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgpu", "copy")).toBe(true);
+  });
 });

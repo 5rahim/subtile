@@ -7,7 +7,7 @@ export const atlasPreferredPages = 4;
 export const atlasAreaDimCeiling = 2048;
 export const atlasMaxPageBudget = 64;
 export const atlasShrinkDelayMs = 15_000;
-const packedAtlasAreaLimit = 3 * 1024 * 1024;
+const packedAtlasAreaLimit = { direct: 3 * 1024 * 1024, copy: 8 * 1024 * 1024 };
 
 export const atlasRound = atlasTileStep;
 export const atlasMaxScreens = atlasMaxPageBudget;
@@ -28,7 +28,8 @@ export function packAtlasPosition(x: number, y: number, layer: number): number {
   return layer * coordLayerStride + y * coordRadix + x;
 }
 
-// Large frames upload faster directly with UNPACK_ROW_LENGTH than through atlas packing.
+// Large frames upload faster image by image than through atlas packing, and a large atlas takes
+// hundreds of megabytes of wasm mem. Copied uploads cost more per image.
 export function shouldUsePackedAtlas(
   heap: WasmHeap,
   layout: AssImageLayout,
@@ -37,9 +38,11 @@ export function shouldUsePackedAtlas(
   backend: ActiveRenderBackend,
   uploadMode: ActiveTextureUploadMode,
 ): boolean {
-  if (head === 0 || imageCount === 0 || backend !== "webgl2" || uploadMode !== "direct") {
+  if (head === 0 || imageCount === 0 || backend !== "webgl2") {
     return true;
   }
+
+  const areaLimit = packedAtlasAreaLimit[uploadMode];
 
   const i32 = heap.i32;
   const u32 = heap.u32;
@@ -56,7 +59,7 @@ export function shouldUsePackedAtlas(
     const h = i32[base + hOff] ?? 0;
     if (w > 0 && h > 0) {
       totalArea += w * h;
-      if (totalArea > packedAtlasAreaLimit) {
+      if (totalArea > areaLimit) {
         return false;
       }
     }

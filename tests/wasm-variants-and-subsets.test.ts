@@ -16,24 +16,23 @@ describe("wasm variant resolution", () => {
     expect(supportsWasmSimd()).toBe(true);
   });
 
-  it("prefers simd-mt on isolated non-Firefox browsers with fallback chain", () => {
+  it("prefers simd-mt on isolated pages with fallback chain", () => {
     expect(
       resolveWasmVariantChain("auto", {
         crossOriginIsolated: true,
         hasSharedArrayBuffer: true,
         supportsSimd: true,
-        userAgent: "Chrome/130.0",
       }),
     ).toEqual(["simd-mt", "simd-st", "baseline-st"]);
   });
 
-  it("skips simd-mt on Firefox and non-isolated pages", () => {
+  it("skips simd-mt when threads are not allowed or the page is not isolated", () => {
     expect(
       resolveWasmVariantChain("auto", {
         crossOriginIsolated: true,
         hasSharedArrayBuffer: true,
         supportsSimd: true,
-        userAgent: "Firefox/162.0",
+        allowThreads: false,
       }),
     ).toEqual(["simd-st", "baseline-st"]);
 
@@ -42,7 +41,6 @@ describe("wasm variant resolution", () => {
         crossOriginIsolated: false,
         hasSharedArrayBuffer: false,
         supportsSimd: true,
-        userAgent: "Chrome/130.0",
       }),
     ).toEqual(["simd-st", "baseline-st"]);
   });
@@ -53,7 +51,6 @@ describe("wasm variant resolution", () => {
         crossOriginIsolated: true,
         hasSharedArrayBuffer: true,
         supportsSimd: false,
-        userAgent: "Safari/15.0",
       }),
     ).toEqual(["baseline-st"]);
   });

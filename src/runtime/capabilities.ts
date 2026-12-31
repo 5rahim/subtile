@@ -178,7 +178,6 @@ export function resolveRuntimePlan(
     readonly backend?: RenderBackend;
   } = {},
 ): RuntimePlan {
-  const userAgent = environment.navigator?.userAgent ?? "";
   const deviceMemory = environment.navigator?.deviceMemory;
   const isLowMemory = typeof deviceMemory === "number" && Number.isFinite(deviceMemory) && deviceMemory <= 2;
 
@@ -186,7 +185,6 @@ export function resolveRuntimePlan(
     crossOriginIsolated: environment.crossOriginIsolated === true,
     hasSharedArrayBuffer: typeof environment.SharedArrayBuffer === "function",
     supportsSimd: supportsWasmSimd(),
-    userAgent,
   });
 
   const hasWorker = typeof (environment as { Worker?: unknown }).Worker === "function";

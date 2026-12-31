@@ -62,7 +62,7 @@ Subtile exposes methods on `SubtileVideoRenderer` for custom players, live edits
 
 Subtile picks the fastest WebAssembly build, drawing backend, and presentation path that the current browser supports.
 
-- WebAssembly builds: Subtile prefers `simd-mt` (SIMD with pthreads) when cross-origin isolation and `SharedArrayBuffer` are available outside Firefox. Otherwise Subtile falls back to `simd-st` (single-threaded SIMD) or `baseline-st` (single-threaded without SIMD).
+- WebAssembly builds: Subtile prefers `simd-mt` (SIMD with pthreads) when cross-origin isolation and `SharedArrayBuffer` are available. Otherwise Subtile falls back to `simd-st` (single-threaded SIMD) or `baseline-st` (single-threaded without SIMD).
 - Drawing backends: Subtile uses WebGL2 by default, and falls back to WebGL1 or Canvas 2D when WebGL2 is unavailable. WebGPU is available as an opt-in backend via `backend: "webgpu"`.
 - Presentation and scheduling: Subtile prefers drawing directly to a transferred `OffscreenCanvas` in the worker, and falls back to `ImageBitmapRenderingContext`, main-thread canvas drawing, or `MainThreadSubtileRenderer` when workers are unavailable. Video synchronization uses `requestVideoFrameCallback` when available, with a `requestAnimationFrame` fallback.
 
@@ -74,21 +74,30 @@ Mean frame time in Chromium:
 
 | Track | Subtile | JASSUB | Akarisub |
 | --- | ---: | ---: | ---: |
-| Light dialogue | 0.2 ms | 0.2 ms | 0.1 ms |
-| Heavy signs | 1.1 ms | 1.8 ms | 2.8 ms |
-| Dense vectors | 2.6 ms | 3.2 ms | 8.3 ms |
-| Animated blur | 1.4 ms | 1.6 ms | 5.2 ms |
+| Light dialogue | < 0.1 ms | 0.2 ms | < 0.1 ms |
+| Heavy signs | 1.3 ms | 1.7 ms | 3.0 ms |
+| Dense vectors | 2.9 ms | 3.3 ms | 9.9 ms |
+| Animated blur | 2.8 ms | 3.4 ms | 12.4 ms |
+
+Mean frame time in Firefox:
+
+| Track | Subtile | JASSUB | Akarisub |
+| --- | ---: | ---: | ---: |
+| Light dialogue | < 0.1 ms | 0.3 ms | < 0.1 ms |
+| Heavy signs | 1.8 ms | 7.3 ms | 3.9 ms |
+| Dense vectors | 5.1 ms | 6.8 ms | 11.6 ms |
+| Animated blur | 3.1 ms | 6.3 ms | 13.9 ms |
 
 Mean frame time in WebKit:
 
 | Track | Subtile | JASSUB | Akarisub |
 | --- | ---: | ---: | ---: |
-| Light dialogue | 0.2 ms | 0.6 ms | 0.2 ms |
-| Heavy signs | 3.8 ms | 6.3 ms | 5.5 ms |
-| Dense vectors | 14.1 ms | 26.0 ms | 23.6 ms |
-| Animated blur | 5.3 ms | 9.5 ms | 8.9 ms |
+| Light dialogue | 0.2 ms | 0.9 ms | 0.2 ms |
+| Heavy signs | 4.3 ms | 6.8 ms | 5.9 ms |
+| Dense vectors | 9.5 ms | 20.0 ms | 20.6 ms |
+| Animated blur | 5.8 ms | 11.1 ms | 14.0 ms |
 
-Startup time on the same tracks was 30 to 75 ms for Subtile, 48 to 127 ms for JASSUB, and 48 to 118 ms for Akarisub.
+Startup time on the same tracks was 45 to 73 ms for Subtile, 69 to 167 ms for JASSUB, and 57 to 123 ms for Akarisub.
 
 Edge cases tested:
 

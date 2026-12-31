@@ -760,9 +760,7 @@ async function createSurfaceRenderer(options: {
 }
 
 function preferredLibassThreadCount(): number {
-  const userAgent = navigator.userAgent.toLowerCase();
-
-  if (userAgent.includes("firefox") || !self.crossOriginIsolated) {
+  if (!self.crossOriginIsolated) {
     return 1;
   }
 

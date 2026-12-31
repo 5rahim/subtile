@@ -10,7 +10,6 @@ export interface WasmVariantEnvironment {
   readonly crossOriginIsolated?: boolean;
   readonly hasSharedArrayBuffer?: boolean;
   readonly supportsSimd?: boolean;
-  readonly userAgent?: string;
   readonly allowThreads?: boolean;
 }
 
@@ -44,8 +43,7 @@ export function resolveWasmVariantChain(
   const canMt =
     (env.allowThreads ?? true) &&
     env.crossOriginIsolated === true &&
-    env.hasSharedArrayBuffer === true &&
-    !(env.userAgent ?? "").toLowerCase().includes("firefox");
+    env.hasSharedArrayBuffer === true;
   const canSimd = env.supportsSimd ?? false;
 
   if (requested === "baseline-st") {
@@ -96,6 +94,5 @@ function defaultWasmEnvironment(): WasmVariantEnvironment {
     crossOriginIsolated: globalThis.crossOriginIsolated,
     hasSharedArrayBuffer: typeof globalThis.SharedArrayBuffer === "function",
     supportsSimd: supportsWasmSimd(),
-    userAgent: typeof navigator === "undefined" ? "" : navigator.userAgent,
   };
 }
