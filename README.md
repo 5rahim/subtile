@@ -68,36 +68,36 @@ Subtile picks the fastest WebAssembly build, drawing backend, and presentation p
 
 ## Comparison
 
-Measured on macOS at 1080p (cross-origin isolated, WebGL2) against `jassub@2.5.41` and `akarisub@2.0.2`.
+Measured on macOS at 1080p (cross-origin isolated, WebGL2) against `jassub@2.5.43` and `akarisub@2.0.2`.
 
 Mean frame time in Chromium:
 
 | Track | Subtile | JASSUB | Akarisub |
 | --- | ---: | ---: | ---: |
-| Light dialogue | < 0.1 ms | 0.2 ms | < 0.1 ms |
-| Heavy signs | 1.3 ms | 1.7 ms | 3.0 ms |
-| Dense vectors | 2.9 ms | 3.3 ms | 9.9 ms |
-| Animated blur | 2.8 ms | 3.4 ms | 12.4 ms |
+| Light dialogue | < 0.1 ms | 0.3 ms | < 0.1 ms |
+| Heavy signs | 1.6 ms | 2.1 ms | 3.6 ms |
+| Dense vectors | 3.3 ms | 3.5 ms | 9.9 ms |
+| Animated blur | 3.2 ms | 3.7 ms | 12.8 ms |
 
 Mean frame time in Firefox:
 
 | Track | Subtile | JASSUB | Akarisub |
 | --- | ---: | ---: | ---: |
-| Light dialogue | < 0.1 ms | 0.3 ms | < 0.1 ms |
-| Heavy signs | 1.8 ms | 7.3 ms | 3.9 ms |
-| Dense vectors | 5.1 ms | 6.8 ms | 11.6 ms |
-| Animated blur | 3.1 ms | 6.3 ms | 13.9 ms |
+| Light dialogue | < 0.1 ms | 0.4 ms | < 0.1 ms |
+| Heavy signs | 2.0 ms | 5.2 ms | 4.1 ms |
+| Dense vectors | 6.3 ms | 7.7 ms | 12.7 ms |
+| Animated blur | 3.5 ms | 7.1 ms | 14.7 ms |
 
 Mean frame time in WebKit:
 
 | Track | Subtile | JASSUB | Akarisub |
 | --- | ---: | ---: | ---: |
 | Light dialogue | 0.2 ms | 0.9 ms | 0.2 ms |
-| Heavy signs | 4.3 ms | 6.8 ms | 5.9 ms |
-| Dense vectors | 9.5 ms | 20.0 ms | 20.6 ms |
-| Animated blur | 5.8 ms | 11.1 ms | 14.0 ms |
+| Heavy signs | 4.6 ms | 7.9 ms | 6.8 ms |
+| Dense vectors | 10.3 ms | 13.9 ms | 22.0 ms |
+| Animated blur | 6.3 ms | 10.8 ms | 14.7 ms |
 
-Startup time on the same tracks was 45 to 73 ms for Subtile, 69 to 167 ms for JASSUB, and 57 to 123 ms for Akarisub.
+Startup time on the same tracks was 32 to 84 ms for Subtile, 54 to 184 ms for JASSUB, and 41 to 123 ms for Akarisub.
 
 Edge cases tested:
 
@@ -107,7 +107,7 @@ Edge cases tested:
 | Reuse `<canvas>` after `destroy()` | Works | Throws | Throws (`offscreenRender`) |
 | No `OffscreenCanvas` | Works | Throws | Works |
 | No Web Workers | Works | Throws | Throws |
-| 4+ heavy tracks in one WebKit tab | Works | Out of memory | Works |
+| 4+ heavy tracks in one WebKit tab | Works | Works | Works |
 
 ## Building from source
 
