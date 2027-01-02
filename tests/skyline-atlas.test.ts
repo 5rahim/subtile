@@ -114,13 +114,14 @@ describe("shouldUsePackedAtlas", () => {
     type: -1,
   };
 
-  function makeHeap(items: readonly (readonly [number, number])[]): WasmHeap {
+  function makeHeap(items: readonly (readonly [width: number, height: number, stride?: number])[]): WasmHeap {
     const buf = new ArrayBuffer((items.length + 1) * 32);
     const dv = new DataView(buf);
-    items.forEach(([w, h], index) => {
+    items.forEach(([w, h, stride = w], index) => {
       const off = (index + 1) * 32;
       dv.setInt32(off, w, true);
       dv.setInt32(off + 4, h, true);
+      dv.setInt32(off + 8, stride, true);
       dv.setUint32(off + 28, index + 1 < items.length ? (index + 2) * 32 : 0, true);
     });
     return new WasmHeap({
@@ -133,9 +134,9 @@ describe("shouldUsePackedAtlas", () => {
   it("keeps packed atlas for normal glyph frames and non-direct backends", () => {
     const small = makeHeap([[200, 100], [300, 120]]);
     expect(shouldUsePackedAtlas(small, layout, 32, 2, "webgl2", "direct")).toBe(true);
+    expect(shouldUsePackedAtlas(small, layout, 32, 2, "webgl2", "copy")).toBe(true);
 
     const large = makeHeap([[2000, 1000], [1500, 1000]]);
-    expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl2", "copy")).toBe(true);
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgpu", "copy")).toBe(true);
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl1", "copy")).toBe(true);
   });
@@ -145,9 +146,25 @@ describe("shouldUsePackedAtlas", () => {
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl2", "direct")).toBe(false);
   });
 
-  it("bypasses packed atlas for WebGL2 copy frames over 8 MiB", () => {
+  it("uploads a few large WebGL2 copy images one by one", () => {
     const large = makeHeap([[3000, 2000], [2000, 1500]]);
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgl2", "copy")).toBe(false);
     expect(shouldUsePackedAtlas(large, layout, 32, 2, "webgpu", "copy")).toBe(true);
+  });
+
+  it("packs many small images even when they cover a large area", () => {
+    const many = makeHeap(Array.from({ length: 1000 }, () => [100, 100] as const));
+    expect(shouldUsePackedAtlas(many, layout, 32, 1000, "webgl2", "direct")).toBe(true);
+    expect(shouldUsePackedAtlas(many, layout, 32, 1000, "webgl2", "copy")).toBe(true);
+  });
+
+  it("limits the packed atlas to 32 MiB", () => {
+    const many = makeHeap(Array.from({ length: 4000 }, () => [100, 100] as const));
+    expect(shouldUsePackedAtlas(many, layout, 32, 4000, "webgl2", "copy")).toBe(false);
+  });
+
+  it("does not count solid images", () => {
+    const solid = makeHeap([[100_000, 80_000, 0], [200, 100]]);
+    expect(shouldUsePackedAtlas(solid, layout, 32, 2, "webgl2", "direct")).toBe(true);
   });
 });

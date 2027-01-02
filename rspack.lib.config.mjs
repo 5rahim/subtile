@@ -4,28 +4,34 @@ import { resolve, typeScriptRule } from "./rspack.shared.config.mjs";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 
-export default {
+// Hosts copy the worker file by itself, so each file is built alone and has no shared chunk.
+const entries = [
+  ["subtile", "./src/index.ts"],
+  ["subtile-worker", "./src/worker/render-worker.ts"],
+];
+
+export default entries.map(([name, entry], index) => ({
+  name,
+  dependencies: entries.slice(0, index).map(([previous]) => previous),
   mode: "production",
   context: root,
-  entry: {
-    subtile: "./src/index.ts",
-    "subtile-worker": "./src/worker/render-worker.ts",
-  },
+  entry: { [name]: entry },
   experiments: {
     outputModule: true,
   },
   output: {
     path: fileURLToPath(new URL("./dist", import.meta.url)),
     filename: "[name].js",
-    clean: true,
+    clean: index === 0,
     module: true,
     library: {
-      type: "module",
+      type: "modern-module",
     },
   },
   devtool: "source-map",
   module: {
     rules: [typeScriptRule],
+    parser: { javascript: { importMeta: false } },
   },
   optimization: {
     minimize: true,
@@ -39,4 +45,4 @@ export default {
     ],
   },
   resolve,
-};
+}));

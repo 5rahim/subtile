@@ -725,7 +725,7 @@ async function createSurfaceRenderer(options: {
   }
 
   if (backend === "webgl1") {
-    return new WebGL1AssRenderer({ canvas, width, height, onContextRestored });
+    return new WebGL1AssRenderer({ canvas, width, height, uploadMode, onContextRestored });
   }
 
   if (backend === "webgl2") {
@@ -745,7 +745,7 @@ async function createSurfaceRenderer(options: {
   }
 
   try {
-    return new WebGL1AssRenderer({ canvas, width, height, onContextRestored });
+    return new WebGL1AssRenderer({ canvas, width, height, uploadMode, onContextRestored });
   } catch (error) {
     errors.push(`webgl1: ${error instanceof Error ? error.message : String(error)}`);
   }

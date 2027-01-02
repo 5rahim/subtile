@@ -471,7 +471,7 @@ async function createMainThreadSurface(options: {
   const { canvas, width, height, backend, uploadMode, onContextRestored } = options;
 
   if (backend === "canvas2d") return new Canvas2DAssRenderer({ canvas, width, height });
-  if (backend === "webgl1") return new WebGL1AssRenderer({ canvas, width, height, onContextRestored });
+  if (backend === "webgl1") return new WebGL1AssRenderer({ canvas, width, height, uploadMode, onContextRestored });
   if (backend === "webgl2") return new WebGL2AssRenderer({ canvas, width, height, uploadMode, threadCount: 1, onContextRestored });
   if (backend === "webgpu") return WebGPUAssRenderer.create({ canvas, width, height, onContextRestored });
 
@@ -479,7 +479,7 @@ async function createMainThreadSurface(options: {
     return new WebGL2AssRenderer({ canvas, width, height, uploadMode, threadCount: 1, onContextRestored });
   } catch {
     try {
-      return new WebGL1AssRenderer({ canvas, width, height, onContextRestored });
+      return new WebGL1AssRenderer({ canvas, width, height, uploadMode, onContextRestored });
     } catch {
       return new Canvas2DAssRenderer({ canvas, width, height });
     }

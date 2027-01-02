@@ -2,9 +2,9 @@ import { forEachAssImage } from "../wasm/ass-image";
 import type { AssImageLayout } from "../wasm/layouts";
 import type { WasmHeap } from "../wasm/memory";
 import { colorTransformFor, identityColorTransform, type ColorTransform, type SubtitleColorSpace, type VideoColorSpace } from "./color";
-import type { ActiveTextureUploadMode, AssSurfaceRenderer, PackedAtlasResult } from "./renderer-types";
+import type { ActiveTextureUploadMode, AssSurfaceRenderer, PackedAtlasResult, TextureUploadMode } from "./renderer-types";
 import { computeAtlasSourceKey, computeTargetAtlasSize, SkylineAtlas } from "./skyline-atlas";
-import { copyStrideRows } from "./webgl2-ass-renderer";
+import { copyStrideRows, shouldUseDirectHeapUpload } from "./webgl2-ass-renderer";
 
 type RenderCanvas = OffscreenCanvas | HTMLCanvasElement;
 
@@ -41,6 +41,7 @@ uniform mat3 u_rgbMatrix;
 uniform vec3 u_rgbBias;
 
 varying vec2 v_maskUv;
+varying float v_solid;
 varying vec4 v_premultColor;
 
 void main() {
@@ -53,6 +54,7 @@ void main() {
 
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_maskUv = (a_atlasOrigin + offset) / u_maskSize;
+  v_solid = a_atlasOrigin.x < 0.0 ? 1.0 : 0.0;
 
   vec3 adjusted = clamp(u_rgbMatrix * a_assRgba.rgb + u_rgbBias, 0.0, 1.0);
   float opacity = 1.0 - a_assRgba.a;
@@ -73,6 +75,7 @@ uniform mat3 u_rgbMatrix;
 uniform vec3 u_rgbBias;
 
 varying vec2 v_maskUv;
+varying float v_solid;
 varying vec4 v_premultColor;
 
 void main() {
@@ -83,6 +86,7 @@ void main() {
 
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_maskUv = a_maskPx / u_maskSize;
+  v_solid = a_maskPx.x < 0.0 ? 1.0 : 0.0;
 
   vec3 adjusted = clamp(u_rgbMatrix * a_assRgba.rgb + u_rgbBias, 0.0, 1.0);
   float opacity = 1.0 - a_assRgba.a;
@@ -96,10 +100,11 @@ precision mediump float;
 uniform sampler2D u_maskTex;
 
 varying vec2 v_maskUv;
+varying float v_solid;
 varying vec4 v_premultColor;
 
 void main() {
-  gl_FragColor = v_premultColor * texture2D(u_maskTex, v_maskUv).r;
+  gl_FragColor = v_premultColor * max(texture2D(u_maskTex, v_maskUv).a, v_solid);
 }
 `;
 
@@ -107,12 +112,12 @@ export interface WebGL1AssRendererOptions {
   readonly canvas: RenderCanvas;
   readonly width: number;
   readonly height: number;
+  readonly uploadMode?: TextureUploadMode;
   readonly onContextRestored?: () => void;
 }
 
 export class WebGL1AssRenderer implements AssSurfaceRenderer {
   readonly backend = "webgl1" as const;
-  readonly uploadMode: ActiveTextureUploadMode = "copy";
   readonly canvas: RenderCanvas;
   gl: WebGLRenderingContext;
   #instancedExt: ANGLE_instanced_arrays | null = null;
@@ -125,6 +130,7 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
   #atlasWidth = 0;
   #atlasHeight = 0;
   #atlasNeedsFullUpload = true;
+  #directHeapUpload: boolean;
   #bandCopyScratch = new Uint8Array(0);
   #uniforms!: {
     readonly resolution: WebGLUniformLocation;
@@ -184,6 +190,7 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
     this.canvas = options.canvas;
     this.canvas.width = options.width;
     this.canvas.height = options.height;
+    this.#directHeapUpload = shouldUseDirectHeapUpload(options.uploadMode ?? "auto");
     this.#onContextRestored = options.onContextRestored;
 
     const context = this.canvas.getContext("webgl", webglContextAttributes);
@@ -214,8 +221,12 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
     return this.#maxTextureSize;
   }
 
-  setUploadMode(): void {
-    return undefined;
+  get uploadMode(): ActiveTextureUploadMode {
+    return this.#directHeapUpload ? "direct" : "copy";
+  }
+
+  setUploadMode(uploadMode: TextureUploadMode): void {
+    this.#directHeapUpload = shouldUseDirectHeapUpload(uploadMode);
   }
 
   renderAtlas(heap: WasmHeap, atlas: PackedAtlasResult): boolean {
@@ -242,7 +253,7 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
       return true;
     }
 
-    const heapView = heap.u8;
+    const heapView = this.#directHeapUpload ? heap.freshU8() : heap.u8;
     const pageBytes = atlas.width * atlas.height;
     const instanceBytes = atlas.instanceCount * 32;
 
@@ -272,20 +283,10 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
           const y = i32[bandBase + b * 3 + 1] ?? 0;
           const h = i32[bandBase + b * 3 + 2] ?? 0;
           if (h <= 0 || y < 0 || y + h > atlas.height) continue;
-          const offset = atlas.bufferPtr + y * atlas.width;
-          const len = atlas.width * h;
-          if (this.#bandCopyScratch.byteLength < len) {
-            this.#bandCopyScratch = new Uint8Array(len);
-          }
-          this.#bandCopyScratch.set(heapView.subarray(offset, offset + len), 0);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, atlas.width, h, gl.LUMINANCE, gl.UNSIGNED_BYTE, this.#bandCopyScratch.subarray(0, len));
+          this.#uploadRows(heapView, atlas.bufferPtr + y * atlas.width, atlas.width, y, h);
         }
       } else {
-        if (this.#bandCopyScratch.byteLength < pageBytes) {
-          this.#bandCopyScratch = new Uint8Array(pageBytes);
-        }
-        this.#bandCopyScratch.set(heapView.subarray(atlas.bufferPtr, atlas.bufferPtr + pageBytes), 0);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, atlas.width, atlas.height, gl.LUMINANCE, gl.UNSIGNED_BYTE, this.#bandCopyScratch.subarray(0, pageBytes));
+        this.#uploadRows(heapView, atlas.bufferPtr, atlas.width, 0, atlas.height);
       }
       this.#atlasNeedsFullUpload = false;
     }
@@ -393,6 +394,14 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
         const h = this.#itemH[i] ?? 0;
         const key = this.#itemKey[i] ?? 0;
 
+        if (this.#itemStride[i] === 0) {
+          this.#itemAtlasX[i] = -1;
+          this.#itemAtlasY[i] = -1;
+          this.#itemLayer[i] = 0;
+          this.#itemCached[i] = 1;
+          continue;
+        }
+
         if (!this.#atlas.pack(w, h, key)) {
           atlasSize = Math.min(this.#maxTextureSize, Math.max(this.#atlasWidth * 2, w, h));
           if (atlasSize <= this.#atlasWidth && atlasSize <= this.#atlasHeight) {
@@ -451,7 +460,7 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
             this.#itemAtlasY[batchEnd] ?? 0,
             w,
             h,
-            gl.LUMINANCE,
+            gl.ALPHA,
             gl.UNSIGNED_BYTE,
             this.#uploadScratch.subarray(0, byteLength),
           );
@@ -496,13 +505,18 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
     dstX: number,
     dstY: number,
   ): void => {
-    if (w <= 0 || h <= 0 || stride < w || bitmap <= 0 || w > this.#maxTextureSize || h > this.#maxTextureSize) {
+    if (
+      w <= 0 ||
+      h <= 0 ||
+      bitmap <= 0 ||
+      (stride !== 0 && (stride < w || w > this.#maxTextureSize || h > this.#maxTextureSize))
+    ) {
       return;
     }
 
     const heapView = this.#activeHeapView;
 
-    if (heapView && bitmap + stride * (h - 1) + w > heapView.byteLength) {
+    if (heapView && stride !== 0 && bitmap + stride * (h - 1) + w > heapView.byteLength) {
       throw new Error(`wasm range ${String(bitmap)}:${String(stride * (h - 1) + w)} exceeds heap size ${String(heapView.byteLength)}`);
     }
 
@@ -521,10 +535,30 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
     this.#itemDstY[idx] = dstY;
     this.#itemCount = idx + 1;
 
+    if (stride === 0) {
+      return;
+    }
+
     if (w > this.#maxW) this.#maxW = w;
     if (h > this.#maxH) this.#maxH = h;
     this.#totalArea += (w + atlasPadding) * (h + atlasPadding);
   };
+
+  #uploadRows(heapView: Uint8Array, offset: number, width: number, y: number, height: number): void {
+    const gl = this.gl;
+    const length = width * height;
+    let rows = heapView.subarray(offset, offset + length);
+
+    if (!this.#directHeapUpload) {
+      if (this.#bandCopyScratch.byteLength < length) {
+        this.#bandCopyScratch = new Uint8Array(length);
+      }
+      this.#bandCopyScratch.set(rows, 0);
+      rows = this.#bandCopyScratch.subarray(0, length);
+    }
+
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, width, height, gl.ALPHA, gl.UNSIGNED_BYTE, rows);
+  }
 
   #drawBatch(start: number, count: number): void {
     const gl = this.gl;
@@ -601,17 +635,18 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
         const h = this.#itemH[src] ?? 0;
         const ax = this.#itemAtlasX[src] ?? 0;
         const ay = this.#itemAtlasY[src] ?? 0;
+        const maskW = ax < 0 ? 0 : w;
         const c = this.#itemColor[src] ?? 0;
         const packed = ((((c >>> 24) & 0xff)) | (((c >>> 16) & 0xff) << 8) | (((c >>> 8) & 0xff) << 16) | ((c & 0xff) << 24)) >>> 0;
         const base = i * 4 * vertexFloats;
 
         floats[base] = x; floats[base + 1] = y; floats[base + 2] = ax; floats[base + 3] = ay; u32[base + 4] = packed;
         const v1 = base + vertexFloats;
-        floats[v1] = x + w; floats[v1 + 1] = y; floats[v1 + 2] = ax + w; floats[v1 + 3] = ay; u32[v1 + 4] = packed;
+        floats[v1] = x + w; floats[v1 + 1] = y; floats[v1 + 2] = ax + maskW; floats[v1 + 3] = ay; u32[v1 + 4] = packed;
         const v2 = base + vertexFloats * 2;
         floats[v2] = x; floats[v2 + 1] = y + h; floats[v2 + 2] = ax; floats[v2 + 3] = ay + h; u32[v2 + 4] = packed;
         const v3 = base + vertexFloats * 3;
-        floats[v3] = x + w; floats[v3 + 1] = y + h; floats[v3 + 2] = ax + w; floats[v3 + 3] = ay + h; u32[v3 + 4] = packed;
+        floats[v3] = x + w; floats[v3 + 1] = y + h; floats[v3 + 2] = ax + maskW; floats[v3 + 3] = ay + h; u32[v3 + 4] = packed;
       }
 
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, floats.subarray(0, batchCount * 4 * vertexFloats));
@@ -718,7 +753,7 @@ export class WebGL1AssRenderer implements AssSurfaceRenderer {
     this.#atlasWidth = width;
     this.#atlasHeight = height;
     gl.bindTexture(gl.TEXTURE_2D, this.#atlasTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, width, height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, null);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.ALPHA, width, height, 0, gl.ALPHA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);

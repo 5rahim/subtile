@@ -127,11 +127,35 @@ describe("Canvas2DAssRenderer", () => {
     expect(backing[px + 2]).toBe(0);
     expect(backing[px + 3]).toBe(255);
     const px2 = (5 * 16 + 5) * 4;
-    expect(backing[px2]).toBe(128);
+    expect(backing[px2]).toBe(255);
     expect(backing[px2 + 3]).toBe(128);
 
     renderer.render(heap, imageLayout, 0, 0);
     expect(clearRect).toHaveBeenCalledWith(4, 5, 2, 2);
+  });
+
+  it("fills the visible part of a solid image from one mask byte", () => {
+    const backing = new Uint8ClampedArray(8 * 8 * 4);
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        createImageData: (w: number, h: number) => ({ width: w, height: h, data: backing }),
+        putImageData: () => undefined,
+        clearRect: () => undefined,
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    const buf = new ArrayBuffer(64);
+    new Int32Array(buf).set([100_000, 80_000, 0, 48, 0x00ff0000, -10, 2, 0], 4);
+    new Uint8Array(buf)[48] = 255;
+
+    const renderer = new Canvas2DAssRenderer({ canvas: fakeCanvas, width: 8, height: 8 });
+    renderer.render(new WasmHeap(makeFakeModule(buf)), imageLayout, 16, 1);
+
+    const pixels = new Uint32Array(backing.buffer);
+    expect(pixels.slice(0, 16).every((pixel) => pixel === 0)).toBe(true);
+    expect(pixels.slice(16).every((pixel) => pixel === 0xff00ff00)).toBe(true);
   });
 });
 

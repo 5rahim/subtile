@@ -24,6 +24,8 @@ const pixelsPtr = 1024;
 function recordingCanvas() {
   const textures: { width: number; height: number; depth: number }[] = [];
   const outside: string[] = [];
+  const draws: number[] = [];
+  let uploads = 0;
   const constants = new Map<string, number>();
   const calls: Record<string, (...args: number[]) => unknown> = {
     getParameter: () => 8192,
@@ -31,12 +33,14 @@ function recordingCanvas() {
     getProgramParameter: () => true,
     texImage3D: (_target, _level, _format, width = 0, height = 0, depth = 0) => textures.push({ width, height, depth }),
     texSubImage3D: (_target, _level, x = 0, y = 0, layer = 0, width = 0, height = 0, layers = 0) => {
+      uploads += 1;
       const texture = textures.at(-1);
       if (!texture || x + width > texture.width || y + height > texture.height || layer + layers > texture.depth) {
         outside.push(`${String(width)}x${String(height)} at ${String(x)},${String(y)} page ${String(layer)}`);
       }
     },
   };
+  calls.drawArraysInstanced = (_mode, _first, _count, instances = 0) => draws.push(instances);
   const gl = new Proxy(calls, {
     has: () => true,
     get: (_target, name) => {
@@ -51,12 +55,12 @@ function recordingCanvas() {
     },
   });
   const canvas = { width: 0, height: 0, getContext: () => gl, addEventListener: () => undefined };
-  return { canvas: canvas as unknown as HTMLCanvasElement, textures, outside };
+  return { canvas: canvas as unknown as HTMLCanvasElement, textures, outside, draws, uploads: () => uploads };
 }
 
-function shapeHeap(width: number, height: number): WasmHeap {
+function shapeHeap(width: number, height: number, stride = width): WasmHeap {
   const buffer = new ArrayBuffer(8 * 1024 * 1024);
-  new Int32Array(buffer, nodePtr, 8).set([width, height, width, pixelsPtr, 0, 0, 0, 0]);
+  new Int32Array(buffer, nodePtr, 8).set([width, height, stride, pixelsPtr, 0, 0, 0, 0]);
   return new WasmHeap({ wasmMemory: { buffer } as WebAssembly.Memory } as unknown as SubtileWasmModule);
 }
 
@@ -95,5 +99,15 @@ describe("WebGL2 atlas", () => {
     renderer.render(heap, layout, nodePtr, 1);
     expect(outside).toEqual([]);
     expect(textures).toHaveLength(allocations);
+  });
+
+  it("draws a solid image larger than any texture without uploading it", () => {
+    const { canvas, textures, draws, uploads } = recordingCanvas();
+    const renderer = new WebGL2AssRenderer({ canvas, width: 1920, height: 1080, uploadMode: "direct" });
+
+    renderer.render(shapeHeap(100_000, 80_000, 0), layout, nodePtr, 1);
+    expect(uploads()).toBe(0);
+    expect(draws).toEqual([1]);
+    expect(Math.max(...textures.map(({ width, height }) => Math.max(width, height)))).toBeLessThanOrEqual(4096);
   });
 });

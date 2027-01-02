@@ -202,6 +202,8 @@ export class Canvas2DAssRenderer implements AssSurfaceRenderer {
       return;
     }
 
+    this.#unpremultiply(imageData.data);
+
     const dirtyX0 = this.#wasEmpty ? this.#minX : Math.min(this.#prevMinX, this.#minX);
     const dirtyY0 = this.#wasEmpty ? this.#minY : Math.min(this.#prevMinY, this.#minY);
     const dirtyX1 = this.#wasEmpty ? this.#maxX : Math.max(this.#prevMaxX, this.#maxX);
@@ -240,6 +242,26 @@ export class Canvas2DAssRenderer implements AssSurfaceRenderer {
     this.#wasEmpty = true;
   }
 
+  #unpremultiply(data: Uint8ClampedArray): void {
+    const width = this.canvas.width;
+
+    for (let y = this.#minY; y < this.#maxY; y += 1) {
+      const end = (y * width + this.#maxX) * 4;
+      for (let offset = (y * width + this.#minX) * 4; offset < end; offset += 4) {
+        const alpha = data[offset + 3] ?? 0;
+
+        if (alpha === 0 || alpha === 255) {
+          continue;
+        }
+
+        const scale = 255 / alpha;
+        data[offset] = (data[offset] ?? 0) * scale;
+        data[offset + 1] = (data[offset + 1] ?? 0) * scale;
+        data[offset + 2] = (data[offset + 2] ?? 0) * scale;
+      }
+    }
+  }
+
   #compositeNode = (
     _pointer: number,
     w: number,
@@ -253,11 +275,11 @@ export class Canvas2DAssRenderer implements AssSurfaceRenderer {
     const heapView = this.#activeHeapView;
     const pixels = this.#pixels32;
 
-    if (!heapView || !pixels || w <= 0 || h <= 0 || stride < w || bitmap <= 0) {
+    if (!heapView || !pixels || w <= 0 || h <= 0 || (stride < w && stride !== 0) || bitmap <= 0) {
       return;
     }
 
-    if (bitmap + stride * (h - 1) + w > heapView.byteLength) {
+    if (stride !== 0 && bitmap + stride * (h - 1) + w > heapView.byteLength) {
       throw new Error(`wasm range ${String(bitmap)}:${String(stride * (h - 1) + w)} exceeds heap size ${String(heapView.byteLength)}`);
     }
 
@@ -288,7 +310,8 @@ export class Canvas2DAssRenderer implements AssSurfaceRenderer {
     const sg = clampByte(((m[1] ?? 0) * rawR + (m[4] ?? 0) * rawG + (m[7] ?? 0) * rawB + (o[1] ?? 0)) * 255);
     const sb = clampByte(((m[2] ?? 0) * rawR + (m[5] ?? 0) * rawG + (m[8] ?? 0) * rawB + (o[2] ?? 0)) * 255);
 
-    const srcXOffset = xStart - dstX;
+    const srcStep = stride === 0 ? 0 : 1;
+    const srcXOffset = (xStart - dstX) * srcStep;
     const srcYOffset = yStart - dstY;
     const imageData = this.#imageData;
 
@@ -302,7 +325,7 @@ export class Canvas2DAssRenderer implements AssSurfaceRenderer {
       let srcRow = bitmap + sy * stride + srcXOffset;
       let dstByte = (y * canvasW + xStart) * 4;
 
-      for (let x = xStart; x < xEnd; x += 1, srcRow += 1, dstByte += 4) {
+      for (let x = xStart; x < xEnd; x += 1, srcRow += srcStep, dstByte += 4) {
         const mask = heapView[srcRow] ?? 0;
 
         if (mask === 0) {

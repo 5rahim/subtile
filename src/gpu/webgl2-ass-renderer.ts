@@ -64,7 +64,7 @@ void main() {
 
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_sampleUv = a_atlasOrigin + offset;
-  v_samplePage = int(a_atlasPage + 0.5);
+  v_samplePage = int(floor(a_atlasPage + 0.5));
 
   vec3 adjusted = clamp(u_rgbMatrix * a_assRgba.rgb + u_rgbBias, 0.0, 1.0);
   float opacity = 1.0 - a_assRgba.a;
@@ -85,7 +85,7 @@ flat in vec4 v_premultColor;
 out vec4 outPixel;
 
 void main() {
-  float mask = texelFetch(u_maskArray, ivec3(v_sampleUv, v_samplePage), 0).r;
+  float mask = v_samplePage < 0 ? 1.0 : texelFetch(u_maskArray, ivec3(v_sampleUv, v_samplePage), 0).r;
   outPixel = v_premultColor * mask;
 }
 `;
@@ -141,7 +141,7 @@ flat in vec4 v_premultColor;
 out vec4 outPixel;
 
 void main() {
-  float mask = texelFetch(u_maskArray, ivec3(v_maskUv, v_maskPage), 0).r;
+  float mask = v_maskPage < 0 ? 1.0 : texelFetch(u_maskArray, ivec3(v_maskUv, v_maskPage), 0).r;
   outPixel = v_premultColor * mask;
 }
 `;
@@ -516,15 +516,14 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
   ): void => {
     if (
       !isRenderableImage(w, h, stride, bitmap) ||
-      w > this.textureLimits.maxTextureSize ||
-      h > this.textureLimits.maxTextureSize
+      (stride !== 0 && (w > this.textureLimits.maxTextureSize || h > this.textureLimits.maxTextureSize))
     ) {
       return;
     }
 
     const heapView = this.#activeHeapView;
 
-    if (heapView && bitmap + stride * (h - 1) + w > heapView.byteLength) {
+    if (heapView && stride !== 0 && bitmap + stride * (h - 1) + w > heapView.byteLength) {
       throw new Error(`wasm range ${String(bitmap)}:${String(stride * (h - 1) + w)} exceeds heap size ${String(heapView.byteLength)}`);
     }
 
@@ -548,6 +547,10 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
     this.#itemKey[idx] = computeAtlasSourceKey(bitmap, w, h, stride);
     this.#itemCount = idx + 1;
 
+    if (stride === 0) {
+      return;
+    }
+
     if (effectivePackW > this.#maxW) this.#maxW = effectivePackW;
     if (h > this.#maxH) this.#maxH = h;
     this.#totalArea += (effectivePackW + atlasPadding) * (h + atlasPadding);
@@ -559,6 +562,11 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
     }
 
     for (let i = 0; i < count; i += 1) {
+      if (this.#itemStride[i] === 0) {
+        this.#itemAtlasLayer[i] = -1;
+        continue;
+      }
+
       const key = this.#itemKey[i] ?? 0;
       const packed = this.#uploadCache.get(key);
 
@@ -665,6 +673,13 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
 
       for (let k = 0; k < count; k += 1) {
         const i = order[k] ?? 0;
+
+        if (this.#itemStride[i] === 0) {
+          this.#itemAtlasLayer[i] = -1;
+          this.#itemCached[i] = 1;
+          continue;
+        }
+
         const packW = this.#itemPackW[i] ?? 0;
         const h = this.#itemH[i] ?? 0;
         const key = this.#itemKey[i] ?? 0;
@@ -680,7 +695,7 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
         this.#itemCached[i] = this.#atlas.resultWasCached ? 1 : 0;
       }
 
-      pageCount = this.#atlas.pageCount;
+      pageCount = Math.max(1, this.#atlas.pageCount);
 
       if (fitAll && pageCount <= maxLayers) {
         break;
@@ -1059,7 +1074,7 @@ export class WebGL2AssRenderer implements AssSurfaceRenderer {
 }
 
 function isRenderableImage(width: number, height: number, stride: number, bitmap: number): boolean {
-  return width > 0 && height > 0 && stride >= width && bitmap > 0;
+  return width > 0 && height > 0 && (stride >= width || stride === 0) && bitmap > 0;
 }
 
 function createProgram(gl: WebGL2RenderingContext, vertexSource: string, fragmentSource: string): WebGLProgram {

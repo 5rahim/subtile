@@ -7,7 +7,9 @@ export const atlasPreferredPages = 4;
 export const atlasAreaDimCeiling = 2048;
 export const atlasMaxPageBudget = 64;
 export const atlasShrinkDelayMs = 15_000;
-const packedAtlasAreaLimit = { direct: 3 * 1024 * 1024, copy: 8 * 1024 * 1024 };
+const packedAtlasSmallArea = 3 * 1024 * 1024;
+const packedAtlasMaxArea = 32 * 1024 * 1024;
+const packedAtlasImageArea = { direct: 16 * 1024, copy: 64 * 1024 };
 
 export const atlasRound = atlasTileStep;
 export const atlasMaxScreens = atlasMaxPageBudget;
@@ -28,8 +30,8 @@ export function packAtlasPosition(x: number, y: number, layer: number): number {
   return layer * coordLayerStride + y * coordRadix + x;
 }
 
-// Large frames upload faster image by image than through atlas packing, and a large atlas takes
-// hundreds of megabytes of wasm mem. Copied uploads cost more per image.
+// many small images are faster in one atlas. large images are
+// faster one by one.
 export function shouldUsePackedAtlas(
   heap: WasmHeap,
   layout: AssImageLayout,
@@ -42,32 +44,30 @@ export function shouldUsePackedAtlas(
     return true;
   }
 
-  const areaLimit = packedAtlasAreaLimit[uploadMode];
-
   const i32 = heap.i32;
   const u32 = heap.u32;
   const wOff = layout.w >> 2;
   const hOff = layout.h >> 2;
+  const strideOff = layout.stride >> 2;
   const nextOff = layout.next >> 2;
   let ptr = head;
   let totalArea = 0;
+  let uploads = 0;
   let steps = 0;
 
   while (ptr !== 0 && steps < imageCount) {
     const base = ptr >> 2;
     const w = i32[base + wOff] ?? 0;
     const h = i32[base + hOff] ?? 0;
-    if (w > 0 && h > 0) {
+    if (w > 0 && h > 0 && i32[base + strideOff] !== 0) {
       totalArea += w * h;
-      if (totalArea > areaLimit) {
-        return false;
-      }
+      uploads += 1;
     }
     ptr = u32[base + nextOff] ?? 0;
     steps += 1;
   }
 
-  return true;
+  return totalArea <= packedAtlasSmallArea || totalArea <= Math.min(packedAtlasMaxArea, uploads * packedAtlasImageArea[uploadMode]);
 }
 
 export function unpackAtlasX(packed: number): number {

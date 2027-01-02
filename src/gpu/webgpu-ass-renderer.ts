@@ -121,7 +121,7 @@ fn vertexMain(
 
 @fragment
 fn fragmentMain(in: VsOut) -> @location(0) vec4f {
-  let mask = textureLoad(maskArray, vec2i(in.maskUv), in.maskPage, 0).r;
+  let mask = select(textureLoad(maskArray, vec2i(in.maskUv), max(in.maskPage, 0), 0).r, 1.0, in.maskPage < 0);
   return in.premultColor * mask;
 }
 `;

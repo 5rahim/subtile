@@ -5,6 +5,7 @@ export interface AssImageSnapshot {
   readonly pointer: number;
   readonly w: number;
   readonly h: number;
+  /** Bytes per row. 0 means a solid image: every pixel is 255 and `bitmap` points to a single byte. */
   readonly stride: number;
   readonly bitmap: number;
   readonly color: number;

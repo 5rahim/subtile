@@ -1,0 +1,73 @@
+--- freetype-2.15.0.orig/src/autofit/ft-hb-ft.c
++++ freetype-2.15.0/src/autofit/ft-hb-ft.c
+@@ -28,6 +28,8 @@
+ #include <freetype/tttables.h>
+ 
+ #ifdef FT_CONFIG_OPTION_USE_HARFBUZZ
++
++#include <freetype/ftadvanc.h>
+ 
+ #include "ft-hb-ft.h"
+ 
+@@ -95,6 +97,46 @@
+   return face;
+ }
+ 
++typedef struct hb_font_funcs_t hb_font_funcs_t;
++typedef hb_bool_t (*ft_hb_nominal_glyph_t) (hb_font_t *font, void *font_data,
++                                            hb_codepoint_t unicode, hb_codepoint_t *glyph,
++                                            void *user_data);
++typedef hb_position_t (*ft_hb_h_advance_t) (hb_font_t *font, void *font_data,
++                                            hb_codepoint_t glyph, void *user_data);
++
++hb_font_funcs_t *hb_font_funcs_create (void);
++void hb_font_funcs_destroy (hb_font_funcs_t *ffuncs);
++void hb_font_funcs_set_nominal_glyph_func (hb_font_funcs_t *ffuncs, ft_hb_nominal_glyph_t func,
++                                           void *user_data, hb_destroy_func_t destroy);
++void hb_font_funcs_set_glyph_h_advance_func (hb_font_funcs_t *ffuncs, ft_hb_h_advance_t func,
++                                             void *user_data, hb_destroy_func_t destroy);
++void hb_font_set_funcs (hb_font_t *font, hb_font_funcs_t *klass,
++                        void *font_data, hb_destroy_func_t destroy);
++
++static hb_bool_t
++ft_hb_ft_nominal_glyph (hb_font_t *font, void *font_data, hb_codepoint_t unicode,
++                        hb_codepoint_t *glyph, void *user_data)
++{
++  FT_UNUSED (font);
++  FT_UNUSED (user_data);
++
++  *glyph = FT_Get_Char_Index ((FT_Face) font_data, unicode);
++  return *glyph != 0;
++}
++
++static hb_position_t
++ft_hb_ft_h_advance (hb_font_t *font, void *font_data, hb_codepoint_t glyph, void *user_data)
++{
++  FT_Fixed advance = 0;
++
++  FT_UNUSED (font);
++  FT_UNUSED (user_data);
++
++  FT_Get_Advance ((FT_Face) font_data, glyph,
++                  FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM, &advance);
++  return (hb_position_t) advance;
++}
++
+ FT_LOCAL_DEF(hb_font_t *)
+ ft_hb_ft_font_create (AF_FaceGlobals globals)
+ {
+@@ -104,6 +146,14 @@
+   face = ft_hb_ft_face_create (globals);
+   font = hb(font_create) (face);
+   hb(face_destroy) (face);
++
++  {
++    hb_font_funcs_t *funcs = hb_font_funcs_create ();
++    hb_font_funcs_set_nominal_glyph_func (funcs, ft_hb_ft_nominal_glyph, NULL, NULL);
++    hb_font_funcs_set_glyph_h_advance_func (funcs, ft_hb_ft_h_advance, NULL, NULL);
++    hb_font_set_funcs (font, funcs, globals->face, NULL);
++    hb_font_funcs_destroy (funcs);
++  }
+   return font;
+ }
+ 

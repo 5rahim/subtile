@@ -24,7 +24,7 @@ export interface NativeRendererHostOptions extends NativeRendererSize {
 export function defaultMemoryLimits(): { readonly glyphLimit: number; readonly bitmapCacheLimit: number } {
   const nav = typeof navigator !== "undefined" ? (navigator as { readonly deviceMemory?: number }) : undefined;
   const lowMemory = typeof nav?.deviceMemory === "number" && nav.deviceMemory <= 2;
-  return lowMemory ? { glyphLimit: 1000, bitmapCacheLimit: 32 } : { glyphLimit: 8000, bitmapCacheLimit: 128 };
+  return lowMemory ? { glyphLimit: 1000, bitmapCacheLimit: 16 } : { glyphLimit: 8000, bitmapCacheLimit: 40 };
 }
 
 export async function loadSubtileWasm(loader: SubtileWasmLoader, options?: Record<string, unknown>): Promise<SubtileWasmModule> {

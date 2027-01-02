@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly SUBTILE_EMSCRIPTEN_VERSION="6.0.12"
+readonly SUBTILE_EMSCRIPTEN_VERSION="7.0.5"
 readonly SUBTILE_FREETYPE_VERSION="2.15.0"
 readonly SUBTILE_FRIBIDI_VERSION="1.0.18"
 readonly SUBTILE_HARFBUZZ_VERSION="15.2.0"

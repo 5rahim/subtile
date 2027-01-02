@@ -1,5 +1,6 @@
 #include "bridge.h"
 #include "subtile_atlas.h"
+#include "subtile_format.h"
 
 #include <ass/ass.h>
 #include <emscripten/console.h>
@@ -7,7 +8,6 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -283,7 +283,14 @@ static void parse_fontselect_log(SubtileRenderer *renderer, const char *message)
   family[len] = '\0';
   unsigned weight = 400;
   unsigned italic = 0;
-  sscanf(comma1 + 1, " %u, %u", &weight, &italic);
+  char *end;
+  const unsigned long parsed_weight = strtoul(comma1 + 1, &end, 10);
+  if (end != comma1 + 1) {
+    weight = (unsigned)parsed_weight;
+    if (*end == ',') {
+      italic = (unsigned)strtoul(end + 1, NULL, 10);
+    }
+  }
   record_missing_font(renderer, family, weight >= 600 ? 1u : 0u, italic ? 1u : 0u, 0u, 0u);
 }
 
@@ -304,7 +311,7 @@ static void log_callback(int level, const char *fmt, va_list args, void *data) {
   char formatted[512];
   va_list copy;
   va_copy(copy, args);
-  vsnprintf(formatted, sizeof(formatted), fmt, copy);
+  subtile_format(formatted, sizeof(formatted), fmt, copy);
   va_end(copy);
 
 #ifndef LIBASS_HAS_FONT_DIAGNOSTICS
@@ -317,8 +324,10 @@ static void log_callback(int level, const char *fmt, va_list args, void *data) {
     return;
   }
 
-  char line[sizeof("Subtile: ") + sizeof(formatted)];
-  snprintf(line, sizeof(line), "Subtile: %s", formatted);
+  static const char prefix[] = "Subtile: ";
+  char line[sizeof(prefix) + sizeof(formatted)];
+  memcpy(line, prefix, sizeof(prefix) - 1);
+  strcpy(line + sizeof(prefix) - 1, formatted);
   emscripten_err(line);
 }
 
@@ -1595,6 +1604,27 @@ static inline uint8_t clamp_u8_float(float v) {
   return (uint8_t)(v + 0.5f);
 }
 
+static void unpremultiply(uint8_t *fb, int canvas_w, int x0, int y0, int x1, int y1) {
+  uint32_t scale[256];
+  scale[0] = 0;
+  for (uint32_t alpha = 1; alpha < 256; alpha += 1) {
+    scale[alpha] = ((255u << 16) + alpha / 2) / alpha;
+  }
+
+  for (int y = y0; y < y1; y += 1) {
+    uint8_t *px = fb + ((size_t)y * (size_t)canvas_w + (size_t)x0) * 4;
+    for (int x = x0; x < x1; x += 1, px += 4) {
+      uint32_t alpha = px[3];
+      if (alpha == 0u || alpha == 255u) {
+        continue;
+      }
+      px[0] = (uint8_t)((px[0] * scale[alpha] + 0x8000u) >> 16);
+      px[1] = (uint8_t)((px[1] * scale[alpha] + 0x8000u) >> 16);
+      px[2] = (uint8_t)((px[2] * scale[alpha] + 0x8000u) >> 16);
+    }
+  }
+}
+
 EMSCRIPTEN_KEEPALIVE
 int subtile_renderer_composite_rgba_dirty(
   SubtileRenderer *renderer,
@@ -1646,7 +1676,7 @@ int subtile_renderer_composite_rgba_dirty(
   int max_y = 0;
 
   for (const ASS_Image *img = (const ASS_Image *)image_ptr; img; img = img->next) {
-    if (img->w <= 0 || img->h <= 0 || img->stride < img->w || !img->bitmap) {
+    if (img->w <= 0 || img->h <= 0 || (img->stride < img->w && img->stride != 0) || !img->bitmap) {
       continue;
     }
 
@@ -1687,6 +1717,7 @@ int subtile_renderer_composite_rgba_dirty(
     int sx_off = x0 - img->dst_x;
     int sy_off = y0 - img->dst_y;
     int span_w = x1 - x0;
+    int step = img->stride ? 1 : 0;
 
 #ifdef __wasm_simd128__
     v128_t v_sa = wasm_u16x8_splat((uint16_t)src_alpha);
@@ -1695,12 +1726,12 @@ int subtile_renderer_composite_rgba_dirty(
 #endif
 
     for (int y = y0, sy = sy_off; y < y1; y += 1, sy += 1) {
-      const uint8_t *src = img->bitmap + (size_t)sy * (size_t)img->stride + (size_t)sx_off;
+      const uint8_t *src = img->bitmap + (size_t)sy * (size_t)img->stride + (size_t)(sx_off * step);
       uint8_t *dst = fb + ((size_t)y * (size_t)canvas_w + (size_t)x0) * 4;
       int x = 0;
 
 #ifdef __wasm_simd128__
-      for (; x + 4 <= span_w; x += 4, src += 4, dst += 16) {
+      for (; x + 4 <= span_w; x += 4, src += 4 * step, dst += 16) {
         uint32_t m4;
         memcpy(&m4, src, 4);
         if (m4 == 0u) {
@@ -1735,7 +1766,7 @@ int subtile_renderer_composite_rgba_dirty(
       }
 #endif
 
-      for (; x < span_w; x += 1, src += 1, dst += 4) {
+      for (; x < span_w; x += 1, src += step, dst += 4) {
         uint32_t mask = src[0];
         if (mask == 0u) {
           continue;
@@ -1754,6 +1785,10 @@ int subtile_renderer_composite_rgba_dirty(
   }
 
   int has_new = (max_x > min_x && max_y > min_y) ? 1 : 0;
+  if (has_new) {
+    unpremultiply(fb, canvas_w, min_x, min_y, max_x, max_y);
+  }
+
   int dirty_x0 = 0;
   int dirty_y0 = 0;
   int dirty_x1 = 0;

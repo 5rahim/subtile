@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NativeRendererHost, SubtileNativeError, WasmHeap, forEachAssImage, readAssImage, type SubtileWasmModule } from "../src";
+import { defaultMemoryLimits } from "../src/wasm/renderer";
 
 class FakeSubtileModule implements SubtileWasmModule {
   readonly wasmMemory = new WebAssembly.Memory({ initial: 1 });
@@ -309,6 +310,19 @@ class FakeSubtileModule implements SubtileWasmModule {
     this.calls.push({ name, args });
   }
 }
+
+describe("default memory limits", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps the caches small and lowers them on devices with little memory", () => {
+    vi.stubGlobal("navigator", { deviceMemory: 8 });
+    expect(defaultMemoryLimits()).toEqual({ glyphLimit: 8000, bitmapCacheLimit: 40 });
+    vi.stubGlobal("navigator", {});
+    expect(defaultMemoryLimits()).toEqual({ glyphLimit: 8000, bitmapCacheLimit: 40 });
+    vi.stubGlobal("navigator", { deviceMemory: 2 });
+    expect(defaultMemoryLimits()).toEqual({ glyphLimit: 1000, bitmapCacheLimit: 16 });
+  });
+});
 
 describe("wasm heap", () => {
   it("writes utf-8 data and frees the allocation after callback", () => {

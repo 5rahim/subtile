@@ -8,6 +8,7 @@
 
 #define SUBTILE_ATLAS_MIN_DIM 256
 #define SUBTILE_ATLAS_ALIGN 64
+#define SUBTILE_ATLAS_SHRINK_FRAMES 240
 
 typedef struct AtlasEntry {
   const uint8_t *bitmap;
@@ -47,6 +48,7 @@ struct SubtileAtlas {
 
   uint8_t *pixels;
   size_t pixel_cap;
+  int oversized_frames;
 
   SubtileAtlasBand *bands;
   int band_cap;
@@ -68,6 +70,10 @@ static inline uint32_t hash_bitmap_key(const uint8_t *bitmap, int32_t w, int32_t
   hval ^= (uint32_t)stride * 0x517cc1b7u;
   hval ^= hval >> 15;
   return hval;
+}
+
+static inline int is_drawable(const ASS_Image *img) {
+  return img->w > 0 && img->h > 0 && img->bitmap && (img->stride >= img->w || img->stride == 0);
 }
 
 static inline int align_up(int value, int align) {
@@ -336,7 +342,7 @@ int subtile_atlas_pack(
 
   int raw_count = 0;
   for (const ASS_Image *cur = head; cur; cur = cur->next) {
-    if (cur->w > 0 && cur->h > 0 && cur->stride >= cur->w && cur->bitmap) {
+    if (is_drawable(cur)) {
       raw_count += 1;
     }
   }
@@ -366,11 +372,25 @@ int subtile_atlas_pack(
   int max_w = 0;
   int max_h = 0;
   uint64_t total_area = 0;
+  const uint8_t *solid = NULL;
 
   for (const ASS_Image *cur = head; cur; cur = cur->next) {
-    if (cur->w <= 0 || cur->h <= 0 || cur->stride < cur->w || !cur->bitmap) {
+    if (!is_drawable(cur)) {
       continue;
     }
+    SubtileAtlasQuad *q = &atlas->quads[item_count];
+    q->dst_x = cur->dst_x;
+    q->dst_y = cur->dst_y;
+    q->w = cur->w;
+    q->h = cur->h;
+    q->color = cur->color;
+
+    if (cur->stride == 0) {
+      solid = cur->bitmap;
+      atlas->item_to_entry[item_count++] = -1;
+      continue;
+    }
+
     if (cur->w > max_size || cur->h > max_size) {
       fail_header(out_header);
       return -1;
@@ -420,14 +440,14 @@ int subtile_atlas_pack(
       slot_idx = (slot_idx + 1u) & mask;
     }
 
-    atlas->item_to_entry[item_count] = entry_idx;
-    SubtileAtlasQuad *q = &atlas->quads[item_count];
-    q->dst_x = cur->dst_x;
-    q->dst_y = cur->dst_y;
-    q->w = cur->w;
-    q->h = cur->h;
-    q->color = cur->color;
-    item_count += 1;
+    atlas->item_to_entry[item_count++] = entry_idx;
+  }
+
+  if (entry_count == 0) {
+    atlas->entries[entry_count++] = (AtlasEntry){ .bitmap = solid, .w = 1, .h = 1, .stride = 1 };
+    max_w = 1;
+    max_h = 1;
+    total_area = 1;
   }
 
   sort_entries_by_height_desc(atlas->entries, atlas->order, entry_count);
@@ -512,16 +532,17 @@ int subtile_atlas_pack(
 
   size_t page_bytes = (size_t)page_w * (size_t)page_h;
   size_t total_bytes = page_bytes * (size_t)pages;
-  if (total_bytes > atlas->pixel_cap) {
-    uint8_t *grown = (uint8_t *)malloc(total_bytes);
-    if (!grown) {
+  atlas->oversized_frames = total_bytes < atlas->pixel_cap / 4 ? atlas->oversized_frames + 1 : 0;
+  if (total_bytes > atlas->pixel_cap || atlas->oversized_frames >= SUBTILE_ATLAS_SHRINK_FRAMES) {
+    free(atlas->pixels);
+    atlas->pixels = (uint8_t *)malloc(total_bytes);
+    atlas->pixel_cap = atlas->pixels ? total_bytes : 0;
+    atlas->oversized_frames = 0;
+    atlas->has_prev = 0;
+    if (!atlas->pixels) {
       fail_header(out_header);
       return -1;
     }
-    free(atlas->pixels);
-    atlas->pixels = grown;
-    atlas->pixel_cap = total_bytes;
-    atlas->has_prev = 0;
   }
 
   if (!grow_ptr((void **)&atlas->bands, &atlas->band_cap, pages, sizeof(SubtileAtlasBand))) {
@@ -558,8 +579,14 @@ int subtile_atlas_pack(
   }
 
   for (int i = 0; i < item_count; i += 1) {
-    const AtlasEntry *e = &atlas->entries[atlas->item_to_entry[i]];
     SubtileAtlasQuad *q = &atlas->quads[i];
+    if (atlas->item_to_entry[i] < 0) {
+      q->atlas_x = -1;
+      q->atlas_y = -1;
+      q->page = -1;
+      continue;
+    }
+    const AtlasEntry *e = &atlas->entries[atlas->item_to_entry[i]];
     q->atlas_x = e->atlas_x;
     q->atlas_y = e->atlas_y;
     q->page = e->page;
